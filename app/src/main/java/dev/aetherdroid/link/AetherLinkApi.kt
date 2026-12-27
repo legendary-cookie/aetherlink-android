@@ -134,6 +134,14 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/batch/stop", "{}")
     }
 
+    suspend fun batchRestart(ids: List<String>, intervalSecs: Int = 3) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("ids", JSONArray(ids))
+            put("interval_secs", intervalSecs)
+        }
+        request("POST", "/api/v1/instances/batch/restart", body.toString())
+    }
+
     suspend fun sendTap(id: String, x: Int, y: Int) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("pointer_id", 0)
@@ -175,12 +183,40 @@ class AetherLinkClient(
         request("POST", "/api/v1/link/desktop/click", body.toString())
     }
 
+    suspend fun sendDesktopInput(
+        monitor: Int,
+        action: String,
+        nx: Float = 0.5f,
+        ny: Float = 0.5f,
+        wheelDelta: Int = 0,
+        text: String? = null,
+        hotkey: String? = null,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("monitor", monitor)
+            put("action", action)
+            put("nx", nx.toDouble())
+            put("ny", ny.toDouble())
+            if (wheelDelta != 0) put("wheel_delta", wheelDelta)
+            if (text != null) put("text", text)
+            if (hotkey != null) put("hotkey", hotkey)
+        }
+        request("POST", "/api/v1/link/desktop/input", body.toString())
+    }
+
     suspend fun fetchThumbnailJpeg(id: String, quality: Int = 72): Bitmap? =
         fetchImage("/api/v1/instances/$id/screen.jpg?q=$quality")
 
     suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
 
+    private fun ensureSecureTransport() {
+        if (!StreamMath.isTransportAllowed(hostUrl)) {
+            throw SecurityException("Cleartext HTTP is only allowed over loopback (ADB USB) or Tailscale WireGuard (100.64.0.0/10); use HTTPS for other hosts.")
+        }
+    }
+
     private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
+        ensureSecureTransport()
         val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
@@ -195,6 +231,7 @@ class AetherLinkClient(
     }
 
     private fun request(method: String, path: String, body: String?, auth: Boolean = true): String {
+        ensureSecureTransport()
         val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = method
             if (auth && authToken.isNotBlank()) {
