@@ -16,6 +16,9 @@ data class RemoteInstance(
     val mode: String,
     val vcpus: Int,
     val ramMb: Int,
+    val ramRssMb: Double,
+    val width: Int,
+    val height: Int,
 )
 
 data class PairResult(
@@ -24,10 +27,38 @@ data class PairResult(
     val sessionToken: String,
 )
 
+data class PingStats(
+    val rttMs: Long,
+    val hwEncoder: String,
+)
+
+data class RemoteMonitor(
+    val index: Int,
+    val name: String,
+    val width: Int,
+    val height: Int,
+    val primary: Boolean,
+)
+
 class AetherLinkClient(
     private val hostUrl: String,
     private val authToken: String,
 ) {
+    fun instanceH264Url(id: String, bitrate: Int, size: String? = null): String {
+        val base = "$hostUrl/api/v1/instances/$id/stream.h264?bitrate=$bitrate"
+        return if (size != null) "$base&size=$size" else base
+    }
+
+    fun desktopH264Url(monitor: Int, width: Int, height: Int, fps: Int, bitrate: Int): String =
+        "$hostUrl/api/v1/link/desktop/stream.h264?monitor=$monitor&width=$width&height=$height&fps=$fps&bitrate=$bitrate"
+
+    suspend fun ping(): PingStats = withContext(Dispatchers.IO) {
+        val t0 = System.nanoTime()
+        val resp = JSONObject(request("GET", "/api/v1/ping", null))
+        val rtt = ((System.nanoTime() - t0) / 1_000_000L).coerceAtLeast(1L)
+        PingStats(rttMs = rtt, hwEncoder = resp.optString("hw_encoder", "auto"))
+    }
+
     suspend fun completePairing(code: String, deviceName: String): PairResult =
         withContext(Dispatchers.IO) {
             val payload = JSONObject().apply {
@@ -51,6 +82,7 @@ class AetherLinkClient(
                 val item = arr.getJSONObject(i)
                 val cfg = item.getJSONObject("config")
                 val met = item.getJSONObject("metrics")
+                val disp = cfg.optJSONObject("display")
                 add(
                     RemoteInstance(
                         id = cfg.getString("id"),
@@ -59,6 +91,27 @@ class AetherLinkClient(
                         mode = cfg.getString("mode"),
                         vcpus = cfg.getInt("vcpus"),
                         ramMb = cfg.getInt("ram_mb"),
+                        ramRssMb = met.optDouble("ram_rss_mb", 0.0),
+                        width = disp?.optInt("width", 1280) ?: 1280,
+                        height = disp?.optInt("height", 720) ?: 720,
+                    ),
+                )
+            }
+        }
+    }
+
+    suspend fun listMonitors(): List<RemoteMonitor> = withContext(Dispatchers.IO) {
+        val arr = JSONArray(request("GET", "/api/v1/link/monitors", null))
+        buildList {
+            for (i in 0 until arr.length()) {
+                val m = arr.getJSONObject(i)
+                add(
+                    RemoteMonitor(
+                        index = m.optInt("index", i),
+                        name = m.optString("name", "Monitor ${i + 1}"),
+                        width = m.optInt("width", 1920),
+                        height = m.optInt("height", 1080),
+                        primary = m.optBoolean("primary", i == 0),
                     ),
                 )
             }
@@ -69,22 +122,70 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/$action", "{}")
     }
 
+    suspend fun batchStart(ids: List<String>, intervalSecs: Int = 5) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("ids", JSONArray(ids))
+            put("interval_secs", intervalSecs)
+        }
+        request("POST", "/api/v1/instances/batch/start", body.toString())
+    }
+
+    suspend fun batchStop() = withContext(Dispatchers.IO) {
+        request("POST", "/api/v1/instances/batch/stop", "{}")
+    }
+
     suspend fun sendTap(id: String, x: Int, y: Int) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
-            put("kind", "down")
             put("pointer_id", 0)
             put("x", x)
             put("y", y)
+            put("action", "tap")
         }
         request("POST", "/api/v1/instances/$id/touch", body.toString())
     }
 
-    suspend fun fetchFrame(id: String): Bitmap? = withContext(Dispatchers.IO) {
-        val conn = (URL("$hostUrl/api/v1/instances/$id/screen.png").openConnection() as HttpURLConnection).apply {
+    suspend fun sendSwipe(id: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) =
+        withContext(Dispatchers.IO) {
+            val body = JSONObject().apply {
+                put("x1", x1)
+                put("y1", y1)
+                put("x2", x2)
+                put("y2", y2)
+                put("duration_ms", durationMs)
+            }
+            request("POST", "/api/v1/instances/$id/swipe", body.toString())
+        }
+
+    suspend fun sendKey(id: String, keycode: Int) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("keycode", keycode) }
+        request("POST", "/api/v1/instances/$id/key", body.toString())
+    }
+
+    suspend fun sendClipboard(id: String, text: String) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply { put("text", text) }
+        request("POST", "/api/v1/instances/$id/clipboard", body.toString())
+    }
+
+    suspend fun sendDesktopClick(monitor: Int, nx: Float, ny: Float) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("monitor", monitor)
+            put("nx", nx.toDouble())
+            put("ny", ny.toDouble())
+        }
+        request("POST", "/api/v1/link/desktop/click", body.toString())
+    }
+
+    suspend fun fetchThumbnailJpeg(id: String, quality: Int = 72): Bitmap? =
+        fetchImage("/api/v1/instances/$id/screen.jpg?q=$quality")
+
+    suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
+
+    private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
+        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
-            setRequestProperty("Authorization", "Bearer $authToken")
+            if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
             connectTimeout = 3000
-            readTimeout = 4000
+            readTimeout = 4500
         }
         try {
             if (conn.responseCode == 200) BitmapFactory.decodeStream(conn.inputStream) else null
@@ -108,8 +209,11 @@ class AetherLinkClient(
             }
         }
         return try {
-            val stream = if (conn.responseCode in 200..299) conn.inputStream else conn.errorStream
-            stream?.bufferedReader()?.readText().orEmpty()
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val text = stream?.bufferedReader()?.readText().orEmpty()
+            if (code !in 200..299) throw IllegalStateException("HTTP $code: $text")
+            text
         } finally {
             conn.disconnect()
         }
