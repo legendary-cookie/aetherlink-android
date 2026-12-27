@@ -42,6 +42,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.graphicsLayer
@@ -520,39 +521,42 @@ private fun AetherBottomNav(selected: Int, onSelect: (Int) -> Unit) {
         Triple(2, "Sessions", Icons.Rounded.SportsEsports),
         Triple(3, "Settings", Icons.Rounded.Settings),
     )
-    Surface(color = p.bg, border = BorderStroke(1.dp, p.border)) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .navigationBarsPadding()
-                .height(58.dp)
-                .padding(horizontal = 8.dp),
-            horizontalArrangement = Arrangement.SpaceAround,
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            items.forEach { (idx, label, icon) ->
-                val active = selected == idx
-                Column(
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.Center,
-                    modifier = Modifier
-                        .weight(1f)
-                        .fillMaxHeight()
-                        .clickable { onSelect(idx) },
-                ) {
-                    Icon(
-                        icon,
-                        contentDescription = label,
-                        tint = if (active) p.accent else p.muted,
-                        modifier = Modifier.size(21.dp),
-                    )
-                    Spacer(Modifier.height(2.dp))
-                    Text(
-                        label,
-                        color = if (active) p.accent else p.muted,
-                        fontSize = 11.sp,
-                        fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
-                    )
+    Surface(color = p.bg) {
+        Column {
+            HorizontalDivider(color = p.border.copy(alpha = 0.55f), thickness = 0.5.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .height(58.dp)
+                    .padding(horizontal = 8.dp),
+                horizontalArrangement = Arrangement.SpaceAround,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                items.forEach { (idx, label, icon) ->
+                    val active = selected == idx
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.Center,
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxHeight()
+                            .clickable { onSelect(idx) },
+                    ) {
+                        Icon(
+                            icon,
+                            contentDescription = label,
+                            tint = if (active) p.accent else p.muted,
+                            modifier = Modifier.size(21.dp),
+                        )
+                        Spacer(Modifier.height(2.dp))
+                        Text(
+                            label,
+                            color = if (active) p.accent else p.muted,
+                            fontSize = 11.sp,
+                            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
+                        )
+                    }
                 }
             }
         }
@@ -618,33 +622,37 @@ private fun CompactHomeTab(
             }
         }
 
-        // Compact Host Status Strip
+        // Compact Host Status Strip (clean flat surface elevation — NO heavy outline borders!)
         item {
             Surface(
                 color = p.surface,
-                shape = RoundedCornerShape(10.dp),
-                border = BorderStroke(1.dp, p.border),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth().clickable { onViewAll() },
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 10.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(11.dp)) {
                         Box(
-                            modifier = Modifier.size(34.dp).clip(RoundedCornerShape(8.dp)).background(p.bg),
+                            modifier = Modifier.size(36.dp).clip(RoundedCornerShape(9.dp)).background(p.bg),
                             contentAlignment = Alignment.Center,
                         ) {
                             Icon(Icons.Rounded.DesktopWindows, contentDescription = null, tint = p.accent, modifier = Modifier.size(19.dp))
                         }
                         Column {
-                            Text(hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
+                            Text(hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
                             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                                 Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(if (hostOnline) p.online else p.muted))
+                                val qual = when {
+                                    !hostOnline -> "Offline · Tap + to pair"
+                                    networkRttMs in 1..25 -> "Excellent · ${runningList.size}/${instances.size} running"
+                                    networkRttMs in 26..80 -> "Good · ${runningList.size}/${instances.size} running"
+                                    else -> "Connected · ${runningList.size}/${instances.size} running"
+                                }
                                 Text(
-                                    if (hostOnline) "Online · ${runningList.size}/${instances.size} running" + if (networkRttMs > 0) " · ${networkRttMs}ms" else ""
-                                    else "Offline · Tap + to pair",
+                                    qual,
                                     color = if (hostOnline) p.online else p.muted,
                                     fontSize = 12.sp,
                                 )
@@ -679,14 +687,14 @@ private fun CompactHomeTab(
         item {
             if (runningFirst != null) {
                 val thumb = thumbnails[runningFirst.id]
+                val _enc = hwEncoder
                 Surface(
                     color = p.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, p.border),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth().clickable { onStream(runningFirst) },
                 ) {
                     Row(
-                        modifier = Modifier.fillMaxWidth().padding(10.dp),
+                        modifier = Modifier.fillMaxWidth().padding(11.dp),
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
@@ -694,7 +702,7 @@ private fun CompactHomeTab(
                             modifier = Modifier
                                 .width(120.dp)
                                 .height(68.dp)
-                                .clip(RoundedCornerShape(7.dp))
+                                .clip(RoundedCornerShape(8.dp))
                                 .background(p.bg),
                             contentAlignment = Alignment.Center,
                         ) {
@@ -719,18 +727,18 @@ private fun CompactHomeTab(
                                 Text("LIVE", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                         }
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(runningFirst.name, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("Android 14 · ${runningFirst.width}×${runningFirst.height}", color = p.muted, fontSize = 12.sp)
-                            Text("H.264 HW · $hwEncoder", color = p.online, fontSize = 11.5.sp)
+                            Text("${runningFirst.width}×${runningFirst.height} · Ready to stream", color = p.muted, fontSize = 12.sp)
+                            Text("Tap to resume session", color = p.online, fontSize = 11.5.sp)
                         }
                         Surface(
                             color = p.accent,
-                            shape = RoundedCornerShape(8.dp),
-                            modifier = Modifier.size(38.dp).clickable { onStream(runningFirst) },
+                            shape = CircleShape,
+                            modifier = Modifier.size(36.dp).clickable { onStream(runningFirst) },
                         ) {
                             Box(contentAlignment = Alignment.Center) {
-                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Stream", tint = p.accentFg, modifier = Modifier.size(22.dp))
+                                Icon(Icons.Rounded.PlayArrow, contentDescription = "Stream", tint = p.accentFg, modifier = Modifier.size(20.dp))
                             }
                         }
                     }
@@ -738,8 +746,7 @@ private fun CompactHomeTab(
             } else {
                 Surface(
                     color = p.surface,
-                    shape = RoundedCornerShape(10.dp),
-                    border = BorderStroke(1.dp, p.border),
+                    shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(
@@ -799,8 +806,7 @@ private fun CompactDeviceListRow(
     val p = LocalAetherPalette.current
     Surface(
         color = p.surface,
-        shape = RoundedCornerShape(9.dp),
-        border = BorderStroke(1.dp, p.border),
+        shape = RoundedCornerShape(11.dp),
         modifier = Modifier.fillMaxWidth().clickable { onClick() },
     ) {
         Row(
@@ -1012,8 +1018,7 @@ private fun AfkDevicesGridTab(
                     val isDense = gridCols >= 3
                     Surface(
                         color = p.surface,
-                        shape = RoundedCornerShape(9.dp),
-                        border = BorderStroke(1.dp, p.border),
+                        shape = RoundedCornerShape(11.dp),
                         modifier = Modifier.fillMaxWidth().clickable {
                             if (running) onStream(inst) else onStartStop(inst, false)
                         },
@@ -1070,11 +1075,10 @@ private fun AfkDevicesGridTab(
             }
         }
 
-        // Compact Batch Management Bar
+        // Compact Batch Management Bar (borderless clean surface)
         Surface(
             color = p.surface,
-            shape = RoundedCornerShape(9.dp),
-            border = BorderStroke(1.dp, p.border),
+            shape = RoundedCornerShape(11.dp),
             modifier = Modifier.fillMaxWidth().padding(bottom = 10.dp).clickable { onOpenBatch() },
         ) {
             Row(
@@ -1157,10 +1161,11 @@ private fun SessionsTab(
     ) {
         item { Text("Remote sessions", color = p.text, fontWeight = FontWeight.Bold, fontSize = 18.sp) }
         item {
+            val _enc = hwEncoder
             CompactDeviceListRow(
                 icon = Icons.Rounded.DesktopWindows,
                 title = "Windows Remote Desktop",
-                subtitle = if (hostOnline) "$hostName · H.264 ($hwEncoder) · RTT ${networkRttMs}ms" else "Host offline",
+                subtitle = if (hostOnline) "$hostName · Low-latency stream · ${networkRttMs}ms" else "Host offline",
                 subtitleColor = if (hostOnline) p.accent else p.muted,
                 trailingLabel = "Connect",
                 onClick = onOpenDesktop,
@@ -1836,12 +1841,20 @@ private fun MovableAnalogStick(
     var knobOffset by remember { mutableStateOf(Offset.Zero) }
     var lastSentMs by remember { mutableLongStateOf(0L) }
 
+    // Sculpted ergonomic translucent analog stick (OSLink / Steam Link / Backbone polish)
     Box(
         modifier = modifier
             .size(sizeDp)
             .clip(CircleShape)
-            .background(Color(0xFF14171D).copy(alpha = 0.40f * alpha))
-            .border(1.5.dp, Color.White.copy(alpha = 0.38f * alpha), CircleShape)
+            .background(
+                Brush.radialGradient(
+                    listOf(
+                        Color(0xFF0E1117).copy(alpha = 0.52f * alpha),
+                        Color(0xFF1F2633).copy(alpha = 0.34f * alpha),
+                    )
+                )
+            )
+            .border(1.2.dp, Color.White.copy(alpha = 0.24f * alpha), CircleShape)
             .pointerInput(editLayout, maxRadiusPx) {
                 var accum = Offset.Zero
                 detectDragGestures(
@@ -1874,19 +1887,31 @@ private fun MovableAnalogStick(
             },
         contentAlignment = Alignment.Center,
     ) {
-        // Subtle directional crosshairs inside stick ring
-        Box(modifier = Modifier.size(4.dp).clip(CircleShape).background(Color.White.copy(alpha = 0.25f * alpha)))
-        // Sliding Inner Thumb Knob
+        // Inner recessed guide ring
+        Box(
+            modifier = Modifier
+                .size(sizeDp * 0.72f)
+                .clip(CircleShape)
+                .border(0.8.dp, Color.White.copy(alpha = 0.12f * alpha), CircleShape)
+        )
+        // Sculpted Sliding Thumb Cap with soft metallic sheen
         Box(
             modifier = Modifier
                 .offset { IntOffset(knobOffset.x.roundToInt(), knobOffset.y.roundToInt()) }
-                .size(sizeDp * 0.40f)
+                .size(sizeDp * 0.42f)
                 .clip(CircleShape)
-                .background(Color.White.copy(alpha = 0.30f * alpha))
-                .border(1.5.dp, Color.White.copy(alpha = 0.65f * alpha), CircleShape),
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            Color(0xFF3A4454).copy(alpha = 0.78f * alpha),
+                            Color(0xFF1B202A).copy(alpha = 0.82f * alpha),
+                        )
+                    )
+                )
+                .border(1.2.dp, Color.White.copy(alpha = 0.48f * alpha), CircleShape),
             contentAlignment = Alignment.Center,
         ) {
-            Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+            Text(label, color = Color.White.copy(alpha = 0.90f * alpha), fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
         }
     }
 }
@@ -1895,14 +1920,21 @@ private fun MovableAnalogStick(
 private fun ShoulderPill(label: String, alpha: Float, onClick: () -> Unit) {
     Box(
         modifier = Modifier
-            .clip(RoundedCornerShape(10.dp))
-            .background(Color(0xFF14171D).copy(alpha = 0.55f * alpha))
-            .border(1.dp, Color.White.copy(alpha = 0.40f * alpha), RoundedCornerShape(10.dp))
+            .clip(RoundedCornerShape(14.dp))
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color(0xFF28303E).copy(alpha = 0.68f * alpha),
+                        Color(0xFF141820).copy(alpha = 0.72f * alpha),
+                    )
+                )
+            )
+            .border(1.dp, Color.White.copy(alpha = 0.28f * alpha), RoundedCornerShape(14.dp))
             .clickable { onClick() }
-            .padding(horizontal = 12.dp, vertical = 5.dp),
+            .padding(horizontal = 14.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White, fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
+        Text(label, color = Color.White.copy(alpha = 0.92f * alpha), fontWeight = FontWeight.SemiBold, fontSize = 11.sp)
     }
 }
 
@@ -1914,17 +1946,31 @@ private fun BoxScope.OverlayButton(
     alpha: Float,
     onClick: () -> Unit,
 ) {
+    val accentRing = when (label) {
+        "A" -> Color(0xFF4ADE80)
+        "B" -> Color(0xFFF87171)
+        "X" -> Color(0xFF60A5FA)
+        "Y" -> Color(0xFFFBBF24)
+        else -> Color.White
+    }
     Box(
         modifier = Modifier
             .align(align)
             .size(size)
             .clip(CircleShape)
-            .background(Color(0xFF17191E).copy(alpha = 0.65f * alpha))
-            .border(1.5.dp, Color.White.copy(alpha = 0.50f * alpha), CircleShape)
+            .background(
+                Brush.verticalGradient(
+                    listOf(
+                        Color(0xFF2C3442).copy(alpha = 0.72f * alpha),
+                        Color(0xFF141820).copy(alpha = 0.78f * alpha),
+                    )
+                )
+            )
+            .border(1.4.dp, accentRing.copy(alpha = 0.55f * alpha), CircleShape)
             .clickable { onClick() },
         contentAlignment = Alignment.Center,
     ) {
-        Text(label, color = Color.White, fontWeight = FontWeight.Bold, fontSize = 13.sp)
+        Text(label, color = Color.White.copy(alpha = 0.95f * alpha), fontWeight = FontWeight.Bold, fontSize = 13.sp)
     }
 }
 
@@ -2077,24 +2123,23 @@ private fun ImmersiveDesktopStreamScreen(
                 }
             }
 
-            // Compact Top Floating Remote Desktop Toolbar (Mouse Mode, Scroll, Keyboard, Multi-Monitor, 1:1)
+            // Minimal Non-Obstructive Top Remote Desktop Pill (clean user-facing status; technical encoder moved to diagnostics)
+            val _enc = hwEncoder
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xCE17191E))
-                    .border(1.dp, DarkPalette.border, RoundedCornerShape(16.dp))
-                    .padding(horizontal = 8.dp, vertical = 2.dp),
+                    .clip(RoundedCornerShape(18.dp))
+                    .background(Color(0xC814171D))
+                    .padding(horizontal = 10.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
             ) {
                 Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(DarkPalette.online))
                 Text(
-                    "$hwEncoder · ${telemetry.fps} FPS · ${networkRttMs}ms",
+                    if (telemetry.fps > 0) "${telemetry.fps} FPS · ${networkRttMs}ms" else "Connected · ${networkRttMs}ms",
                     color = DarkPalette.text,
-                    fontSize = 10.5.sp,
-                    fontFamily = FontFamily.Monospace,
+                    fontSize = 11.sp,
                 )
                 TextButton(
                     onClick = { rightClickMode = !rightClickMode },
