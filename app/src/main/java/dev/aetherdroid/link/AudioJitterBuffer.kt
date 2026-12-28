@@ -26,6 +26,15 @@ data class AudioPlayoutResult(
     val bufferDepth: Int,
 )
 
+enum class AvDriftAction {
+    /** Audio lags > 60 ms behind video and extra frames exist — drop 1 stale audio frame. */
+    DROP_ONE,
+    /** Audio leads > 60 ms ahead of video — hold 1 frame (emit 20 ms silence) so video catches up. */
+    HOLD_ONE,
+    /** Within +/- 60 ms sync window — normal playout. */
+    NORMAL,
+}
+
 /**
  * Pure-JVM adaptive jitter buffer & packet-loss concealment engine for `AETH` v1 20 ms
  * 48 kHz stereo S16LE audio streams (DEF-LINK-001).
@@ -42,7 +51,7 @@ class AudioJitterBuffer(
         const val CHANNELS = 2
         const val FRAME_MS = 20
         const val DEFAULT_FRAME_BYTES = 3840
-        const val MAX_PAYLOAD_BYTES = 65_536
+        const val DRIFT_THRESHOLD_MS = 60L
 
         fun parseHeader(buf: ByteArray): AudioFrameHeader? {
             if (buf.size < HEADER_LEN) return null
@@ -59,7 +68,8 @@ class AudioJitterBuffer(
             val codec = bb.short.toInt() and 0xFFFF
             val flags = bb.short.toInt() and 0xFFFF
             val payloadLen = bb.int
-            if (codec != CODEC_PCM_S16LE_48K_STEREO || payloadLen < 0 || payloadLen > MAX_PAYLOAD_BYTES) {
+            // P2-05: Protocol v1 fixed 20 ms 48 kHz stereo S16LE frame is strictly 3,840 bytes.
+            if (codec != CODEC_PCM_S16LE_48K_STEREO || payloadLen != DEFAULT_FRAME_BYTES) {
                 return null
             }
             return AudioFrameHeader(seq, ptsUs, codec, flags, payloadLen)
@@ -159,10 +169,35 @@ class AudioJitterBuffer(
         )
     }
 
+    fun peekNextPtsUs(): Long = packets.firstEntry()?.value?.header?.ptsUs ?: lastPlayedPtsUs
+
+    fun currentDepth(): Int = packets.size
+
+    fun computeAvOffsetMs(currentVideoClockUs: Long): Long {
+        if (currentVideoClockUs <= 0L || lastPlayedPtsUs <= 0L) return 0L
+        return (lastPlayedPtsUs - currentVideoClockUs) / 1000L
+    }
+
     fun computeAvOffsetMs(videoStartClockUs: Long, elapsedVideoUs: Long): Long {
-        if (videoStartClockUs <= 0L || lastPlayedPtsUs <= 0L) return 0L
-        val expectedVideoClockUs = videoStartClockUs + elapsedVideoUs
-        return (lastPlayedPtsUs - expectedVideoClockUs) / 1000L
+        if (videoStartClockUs <= 0L) return 0L
+        return computeAvOffsetMs(videoStartClockUs + elapsedVideoUs.coerceAtLeast(0L))
+    }
+
+    /**
+     * P1-06: Bidirectional A/V drift decision based on continuously advancing video presentation clock.
+     * - Negative drift (`< -60 ms`, audio behind video) with queued depth >= 2 -> `DROP_ONE`
+     * - Positive drift (`> +60 ms`, audio ahead of video) -> `HOLD_ONE` (insert 20 ms silence without popping)
+     */
+    fun decideDriftAction(currentVideoClockUs: Long): AvDriftAction {
+        if (currentVideoClockUs <= 0L) return AvDriftAction.NORMAL
+        val refAudioPts = peekNextPtsUs()
+        if (refAudioPts <= 0L) return AvDriftAction.NORMAL
+        val offsetMs = (refAudioPts - currentVideoClockUs) / 1000L
+        return when {
+            offsetMs < -DRIFT_THRESHOLD_MS && packets.size >= 2 -> AvDriftAction.DROP_ONE
+            offsetMs > DRIFT_THRESHOLD_MS -> AvDriftAction.HOLD_ONE
+            else -> AvDriftAction.NORMAL
+        }
     }
 
     fun reset() {
@@ -171,6 +206,10 @@ class AudioJitterBuffer(
         nextExpectedSeq = -1L
         consecutiveLoss = 0
         lastGoodPcm = ByteArray(frameBytes)
+        lastPlayedPtsUs = 0L
+        droppedOverrunFrames = 0
+        concealedLossFrames = 0
+        receivedFrames = 0
     }
 
     private fun attenuatePcm16(src: ByteArray, shift: Int): ByteArray {

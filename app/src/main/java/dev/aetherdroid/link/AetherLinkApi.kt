@@ -6,8 +6,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.util.UUID
 
 data class RemoteInstance(
     val id: String,
@@ -185,8 +183,14 @@ class AetherLinkClient(
             request("POST", "/api/v1/instances/$id/touch", body.toString())
         }
 
-    suspend fun releaseInputs(id: String) = withContext(Dispatchers.IO) {
-        request("POST", "/api/v1/instances/$id/release-inputs", "{}")
+    suspend fun releaseInputs(id: String): Boolean = withContext(Dispatchers.IO) {
+        val raw = request("POST", "/api/v1/instances/$id/release-inputs", "{}")
+        val obj = runCatching { JSONObject(raw) }.getOrNull()
+        val ok = obj?.optBoolean("released", true) ?: true
+        if (!ok) {
+            throw IllegalStateException("Remote host did not acknowledge input release for $id")
+        }
+        true
     }
 
     suspend fun sendSwipe(id: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) =
@@ -286,12 +290,8 @@ class AetherLinkClient(
     suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
 
     private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
-        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
+        val conn = PinnedTls.openAuthenticatedConnection("$hostUrl$path", authToken, pinnedCertSha256).apply {
             requestMethod = "GET"
-            if (authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer $authToken")
-                setRequestProperty("X-Aether-Nonce", UUID.randomUUID().toString())
-            }
             connectTimeout = 3000
             readTimeout = 4500
         }
@@ -303,12 +303,13 @@ class AetherLinkClient(
     }
 
     private fun request(method: String, path: String, body: String?, auth: Boolean = true): String {
-        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
+        val conn = PinnedTls.openAuthenticatedConnection(
+            "$hostUrl$path",
+            authToken,
+            pinnedCertSha256,
+            includeAuth = auth,
+        ).apply {
             requestMethod = method
-            if (auth && authToken.isNotBlank()) {
-                setRequestProperty("Authorization", "Bearer $authToken")
-                setRequestProperty("X-Aether-Nonce", UUID.randomUUID().toString())
-            }
             setRequestProperty("Content-Type", "application/json")
             connectTimeout = 4000
             readTimeout = 6000

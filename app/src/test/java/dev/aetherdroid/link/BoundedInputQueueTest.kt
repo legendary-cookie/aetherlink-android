@@ -86,4 +86,63 @@ class BoundedInputQueueTest {
         val actualReleases = delivered.filter { it.startsWith("RELEASE-") || it == "FINAL-RELEASE" }
         assertEquals(expectedReleases, actualReleases)
     }
+
+    @Test
+    fun releaseOnlySaturationRespectsStrictAbsoluteQueueBoundAndDeliversFinalReleaseLast() = runBlocking {
+        val exec = Executors.newSingleThreadExecutor()
+        val maxCap = 8
+        val reserve = 8
+        val totalBound = maxCap + reserve
+        val queue = BoundedInputQueue(
+            dispatcher = exec.asCoroutineDispatcher(),
+            maxCapacity = maxCap,
+            essentialReserve = reserve,
+            onCloseDispatcher = { exec.shutdown() },
+        )
+
+        val delivered = Collections.synchronizedList(mutableListOf<String>())
+        val gate = CountDownLatch(1)
+
+        queue.enqueue(InputPriority.ESSENTIAL) {
+            delivered.add("BLOCKER")
+            gate.await(5, TimeUnit.SECONDS)
+        }
+        // Saturate exclusively with 200 release tasks while consumer is blocked (P0-02 regression)
+        for (i in 1..200) {
+            assertTrue(queue.enqueue(InputPriority.ESSENTIAL_RELEASE) { delivered.add("REL-$i") })
+        }
+        // Reserve dedicated final release slot without growing queue past totalBound
+        queue.closeWithRelease { delivered.add("FINAL-RELEASE-ALL") }
+        gate.countDown()
+        queue.workerJob.join()
+
+        assertTrue(
+            "queue must NEVER exceed maxCapacity + essentialReserve ($totalBound), observed ${queue.maxObservedSize}",
+            queue.maxObservedSize <= totalBound,
+        )
+        assertTrue("excess release-only burst must coalesce to stay bounded", queue.coalescedReleases > 150)
+        assertEquals("FINAL-RELEASE-ALL", delivered.last())
+        assertTrue("latest queued release before close must survive", delivered.contains("REL-200"))
+    }
+
+    @Test
+    fun failedReleaseTaskIsRetriedAndCounted() = runBlocking {
+        val exec = Executors.newSingleThreadExecutor()
+        val queue = BoundedInputQueue(
+            dispatcher = exec.asCoroutineDispatcher(),
+            maxCapacity = 8,
+            essentialReserve = 8,
+            onCloseDispatcher = { exec.shutdown() },
+        )
+        var attempts = 0
+        queue.enqueue(InputPriority.ESSENTIAL_RELEASE) {
+            attempts++
+            if (attempts == 1) throw IllegalStateException("transient release error")
+        }
+        queue.close()
+        queue.workerJob.join()
+
+        assertEquals(2, attempts)
+        assertEquals(1, queue.failedTasks)
+    }
 }

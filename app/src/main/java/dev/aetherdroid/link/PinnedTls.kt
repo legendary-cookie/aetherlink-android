@@ -1,11 +1,12 @@
 package dev.aetherdroid.link
 
 import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import java.security.MessageDigest
 import java.security.SecureRandom
 import java.security.cert.CertificateException
 import java.security.cert.X509Certificate
+import java.util.UUID
 import javax.net.ssl.HostnameVerifier
 import javax.net.ssl.HttpsURLConnection
 import javax.net.ssl.SSLContext
@@ -53,13 +54,20 @@ object PinnedTls {
                 "Cleartext HTTP is only allowed over loopback (ADB USB) or Tailscale WireGuard (100.64.0.0/10); use HTTPS with certificate pinning for local Wi-Fi.",
             )
         }
-        val conn = URL(urlString).openConnection() as HttpURLConnection
+        val uri = URI(urlString.trim())
         val pinProvided = !rawPin.isNullOrBlank()
         val pin = normalizePin(rawPin)
         // P2-02: Never silently downgrade a malformed non-blank pin to default CA trust.
         if (pinProvided && pin == null) {
             throw SecurityException("Malformed TLS SHA-256 certificate fingerprint; expected 64 hex characters.")
         }
+        // P1-03: Whenever a certificate pin is configured, require HTTPS strictly (never silently ignore pin on HTTP).
+        if (pinProvided && !uri.scheme.equals("https", ignoreCase = true)) {
+            throw SecurityException("TLS certificate pin requires an https:// host URL.")
+        }
+        val conn = uri.toURL().openConnection() as HttpURLConnection
+        // P1-03: Disable automatic HTTP redirects so cross-origin/HTTP redirects cannot bypass transport validation.
+        conn.instanceFollowRedirects = false
         if (conn is HttpsURLConnection && pin != null) {
             val tm = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}
@@ -85,6 +93,25 @@ object PinnedTls {
                     .getOrNull()
                 leaf != null && matchesPin(leaf.encoded, pin)
             }
+        }
+        return conn
+    }
+
+    /**
+     * P1-02: Centralized authenticated connection builder shared by JSON REST, image polling,
+     * H.264 video streaming, and synchronized audio streaming — always attaches a fresh
+     * `X-Aether-Nonce` UUID whenever bearer authorization is present.
+     */
+    fun openAuthenticatedConnection(
+        urlString: String,
+        bearerToken: String,
+        rawPin: String? = null,
+        includeAuth: Boolean = true,
+    ): HttpURLConnection {
+        val conn = openConnection(urlString, rawPin)
+        if (includeAuth && bearerToken.isNotBlank()) {
+            conn.setRequestProperty("Authorization", "Bearer $bearerToken")
+            conn.setRequestProperty("X-Aether-Nonce", UUID.randomUUID().toString())
         }
         return conn
     }

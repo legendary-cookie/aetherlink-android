@@ -8,6 +8,7 @@ import java.io.BufferedInputStream
 import java.io.EOFException
 import java.net.HttpURLConnection
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
 
 data class AudioTelemetry(
@@ -38,15 +39,19 @@ class AudioStreamPlayer(
     private val streamUrl: String,
     private val token: String,
     private val pinnedCertSha256: String? = null,
-    private val videoClockProvider: () -> Pair<Long, Long> = { 0L to 0L },
+    private val currentVideoClockUsProvider: () -> Long = { 0L },
     private val onTelemetry: (AudioTelemetry) -> Unit = {},
 ) {
     private val running = AtomicBoolean(false)
     private val muted = AtomicBoolean(false)
     private val connected = AtomicBoolean(false)
+    private val sessionGeneration = AtomicInteger(0)
     private val sourceLabel = AtomicReference("Connecting")
     private val jitterLock = Any()
     private val jitter = AudioJitterBuffer()
+    private val resourceLock = Any()
+    private var activeConn: HttpURLConnection? = null
+    private var activeTrack: AudioTrack? = null
     private var netThread: Thread? = null
     private var playoutThread: Thread? = null
 
@@ -56,32 +61,74 @@ class AudioStreamPlayer(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        val gen = sessionGeneration.incrementAndGet()
         synchronized(jitterLock) { jitter.reset() }
-        netThread = Thread({ runNetworkLoop() }, "AetherLink-AudioNet").apply {
-            isDaemon = true
-            start()
-        }
-        playoutThread = Thread({ runPlayoutLoop() }, "AetherLink-AudioOut").apply {
-            isDaemon = true
-            start()
+        synchronized(resourceLock) {
+            netThread = Thread({ runNetworkLoop(gen) }, "AetherLink-AudioNet").apply {
+                isDaemon = true
+                start()
+            }
+            playoutThread = Thread({ runPlayoutLoop(gen) }, "AetherLink-AudioOut").apply {
+                isDaemon = true
+                start()
+            }
         }
     }
 
-    fun stop() {
+    /**
+     * P1-07: Deterministic, non-blocking-on-UI resource teardown:
+     * invalidates generation, disconnects the active HTTP socket and pauses/flushes/stops
+     * `AudioTrack` immediately to unblock reads/writes, interrupts workers, and joins off-thread.
+     */
+    fun stop(awaitTimeoutMs: Long = 0L) {
         running.set(false)
         connected.set(false)
-        netThread?.interrupt()
-        playoutThread?.interrupt()
-        netThread = null
-        playoutThread = null
+        sessionGeneration.incrementAndGet()
+        val connToClose: HttpURLConnection?
+        val trackToStop: AudioTrack?
+        val nt: Thread?
+        val pt: Thread?
+        synchronized(resourceLock) {
+            connToClose = activeConn
+            activeConn = null
+            trackToStop = activeTrack
+            activeTrack = null
+            nt = netThread
+            pt = playoutThread
+            netThread = null
+            playoutThread = null
+        }
+        runCatching { connToClose?.disconnect() }
+        runCatching {
+            trackToStop?.pause()
+            trackToStop?.flush()
+            trackToStop?.stop()
+        }
+        nt?.interrupt()
+        pt?.interrupt()
+        if (awaitTimeoutMs > 0L) {
+            runCatching { nt?.join(awaitTimeoutMs) }
+            runCatching { pt?.join(awaitTimeoutMs) }
+        } else if (nt != null || pt != null) {
+            Thread({
+                runCatching { nt?.join(1500L) }
+                runCatching { pt?.join(1500L) }
+            }, "AetherLink-AudioJoin").apply {
+                isDaemon = true
+                start()
+            }
+        }
     }
 
-    private fun runNetworkLoop() {
+    private fun isActiveGeneration(gen: Int): Boolean =
+        running.get() && sessionGeneration.get() == gen
+
+    private fun runNetworkLoop(gen: Int) {
         var backoffMs = 300L
-        while (running.get()) {
-            val ok = runSingleNetworkSession()
+        while (isActiveGeneration(gen)) {
+            val ok = runSingleNetworkSession(gen)
             connected.set(false)
-            if (!running.get()) break
+            if (!isActiveGeneration(gen)) break
             if (ok) {
                 backoffMs = 300L
             } else {
@@ -101,15 +148,22 @@ class AudioStreamPlayer(
         }
     }
 
-    private fun runSingleNetworkSession(): Boolean {
+    private fun runSingleNetworkSession(gen: Int): Boolean {
         var conn: HttpURLConnection? = null
         var gotAnyFrame = false
         try {
-            conn = PinnedTls.openConnection(streamUrl, pinnedCertSha256).apply {
+            // P1-02: Route through centralized authenticated helper so X-Aether-Nonce is always attached.
+            conn = PinnedTls.openAuthenticatedConnection(streamUrl, token, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 6000
                 requestMethod = "GET"
-                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
+            }
+            synchronized(resourceLock) {
+                if (!isActiveGeneration(gen)) {
+                    runCatching { conn.disconnect() }
+                    return false
+                }
+                activeConn = conn
             }
             if (conn.responseCode !in 200..299) {
                 sourceLabel.set("HTTP ${conn.responseCode}")
@@ -121,7 +175,7 @@ class AudioStreamPlayer(
 
             val input = BufferedInputStream(conn.inputStream, 32 * 1024)
             val hdrBuf = ByteArray(AudioJitterBuffer.HEADER_LEN)
-            while (running.get()) {
+            while (isActiveGeneration(gen)) {
                 readFully(input, hdrBuf, AudioJitterBuffer.HEADER_LEN)
                 val hdr = AudioJitterBuffer.parseHeader(hdrBuf)
                     ?: throw IllegalStateException("corrupt AETH audio header")
@@ -138,6 +192,9 @@ class AudioStreamPlayer(
         } catch (_: Throwable) {
             return gotAnyFrame
         } finally {
+            synchronized(resourceLock) {
+                if (activeConn === conn) activeConn = null
+            }
             runCatching { conn?.disconnect() }
         }
     }
@@ -166,35 +223,55 @@ class AudioStreamPlayer(
             .build()
     }
 
-    private fun runPlayoutLoop() {
+    private fun runPlayoutLoop(gen: Int) {
         var track: AudioTrack? = null
         val silence = ByteArray(AudioJitterBuffer.DEFAULT_FRAME_BYTES)
         var lastStatsMs = System.currentTimeMillis()
         try {
             track = buildAudioTrack().apply { play() }
-            while (running.get()) {
-                val (vStartUs, vElapsedUs) = videoClockProvider()
+            synchronized(resourceLock) {
+                if (!isActiveGeneration(gen)) {
+                    runCatching { track.stop() }
+                    runCatching { track.release() }
+                    return
+                }
+                activeTrack = track
+            }
+            while (isActiveGeneration(gen)) {
+                val videoClockUs = currentVideoClockUsProvider()
                 val playout: AudioPlayoutResult?
+                val heldForVideo: Boolean
                 val avMs: Long
                 val concealed: Int
                 val overruns: Int
+                val depthNow: Int
                 synchronized(jitterLock) {
-                    // Active A/V drift correction: if audio lags >60 ms behind video clock and extra
-                    // frames are queued, skip 1 stale frame to tighten A/V sync.
-                    var p = jitter.pop()
-                    if (p != null && vStartUs > 0L) {
-                        val drift = jitter.computeAvOffsetMs(vStartUs, vElapsedUs)
-                        if (drift < -60L && p.bufferDepth >= 2) {
-                            p = jitter.pop() ?: p
+                    // P1-06: Bidirectional A/V drift correction against continuous video clock.
+                    when (jitter.decideDriftAction(videoClockUs)) {
+                        AvDriftAction.HOLD_ONE -> {
+                            heldForVideo = true
+                            playout = null
+                        }
+                        AvDriftAction.DROP_ONE -> {
+                            heldForVideo = false
+                            val skipped = jitter.pop()
+                            playout = jitter.pop() ?: skipped
+                        }
+                        AvDriftAction.NORMAL -> {
+                            heldForVideo = false
+                            playout = jitter.pop()
                         }
                     }
-                    playout = p
-                    avMs = jitter.computeAvOffsetMs(vStartUs, vElapsedUs)
+                    avMs = jitter.computeAvOffsetMs(videoClockUs)
                     concealed = jitter.concealedLossFrames
                     overruns = jitter.droppedOverrunFrames
+                    depthNow = jitter.currentDepth()
                 }
 
-                if (playout != null) {
+                if (heldForVideo) {
+                    // Hold 1 frame (20 ms silence) so video catches up cleanly without stalling AudioTrack.
+                    track.write(silence, 0, silence.size, AudioTrack.WRITE_BLOCKING)
+                } else if (playout != null) {
                     val outBytes = if (muted.get()) silence else playout.pcmBytes
                     if (outBytes.isNotEmpty()) {
                         track.write(outBytes, 0, outBytes.size, AudioTrack.WRITE_BLOCKING)
@@ -207,7 +284,7 @@ class AudioStreamPlayer(
                                 connected = connected.get(),
                                 muted = muted.get(),
                                 source = sourceLabel.get(),
-                                bufferMs = playout.bufferDepth * AudioJitterBuffer.FRAME_MS,
+                                bufferMs = depthNow * AudioJitterBuffer.FRAME_MS,
                                 concealedFrames = concealed,
                                 overrunDrops = overruns,
                                 avOffsetMs = avMs,
@@ -215,7 +292,7 @@ class AudioStreamPlayer(
                         )
                         Log.d(
                             "AetherLinkAudio",
-                            "LIVE source=${sourceLabel.get()} buf_ms=${playout.bufferDepth * AudioJitterBuffer.FRAME_MS} av_offset_ms=$avMs plc=$concealed drops=$overruns",
+                            "LIVE source=${sourceLabel.get()} buf_ms=${depthNow * AudioJitterBuffer.FRAME_MS} av_offset_ms=$avMs plc=$concealed drops=$overruns",
                         )
                     }
                 } else {
@@ -224,8 +301,11 @@ class AudioStreamPlayer(
                 }
             }
         } catch (_: Throwable) {
-            // Exited via stop() interrupt
+            // Exited via stop() interrupt or AudioTrack stop
         } finally {
+            synchronized(resourceLock) {
+                if (activeTrack === track) activeTrack = null
+            }
             runCatching { track?.stop() }
             runCatching { track?.release() }
         }

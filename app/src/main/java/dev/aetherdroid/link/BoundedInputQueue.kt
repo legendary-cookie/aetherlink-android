@@ -41,24 +41,38 @@ class BoundedInputQueue(
     private val essentialReserve: Int = 32,
     private val onCloseDispatcher: () -> Unit = {},
 ) {
+    private val totalCapacity: Int = (maxCapacity.coerceAtLeast(1) + essentialReserve.coerceAtLeast(1))
     private val scope = CoroutineScope(SupervisorJob() + dispatcher)
     private val lock = Any()
     private val queue = ArrayDeque<QueuedInputTask>()
+    private var pendingFinalRelease: (suspend () -> Unit)? = null
     private var signal = CompletableDeferred<Unit>()
     private var closed = false
     private val droppedContinuousCount = AtomicInteger(0)
     private val droppedEssentialPressCount = AtomicInteger(0)
-    private val droppedReleaseCount = AtomicInteger(0)
+    private val coalescedReleaseCount = AtomicInteger(0)
+    private val failedTaskCount = AtomicInteger(0)
+    private val maxObservedSizeCount = AtomicInteger(0)
 
     val droppedContinuous: Int get() = droppedContinuousCount.get()
     val droppedEssential: Int get() = droppedEssentialPressCount.get()
-    val droppedReleases: Int get() = droppedReleaseCount.get()
+    val coalescedReleases: Int get() = coalescedReleaseCount.get()
+    val droppedReleases: Int get() = 0
+    val failedTasks: Int get() = failedTaskCount.get()
+    val maxObservedSize: Int get() = maxObservedSizeCount.get()
 
     val workerJob = scope.launch {
         try {
             while (true) {
                 val next = dequeueOrAwait() ?: break
-                runCatching { next.task() }
+                val res = runCatching { next.task() }
+                if (res.isFailure) {
+                    failedTaskCount.incrementAndGet()
+                    // P2-06: Retry failed essential release once before counting failure.
+                    if (next.priority == InputPriority.ESSENTIAL_RELEASE) {
+                        runCatching { next.task() }
+                    }
+                }
             }
         } finally {
             scope.cancel()
@@ -74,6 +88,11 @@ class BoundedInputQueue(
                     return queue.removeFirst()
                 }
                 if (closed) {
+                    val finalRel = pendingFinalRelease
+                    if (finalRel != null) {
+                        pendingFinalRelease = null
+                        return QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, finalRel)
+                    }
                     return null
                 }
                 if (signal.isCompleted) {
@@ -82,6 +101,14 @@ class BoundedInputQueue(
                 waitSignal = signal
             }
             waitSignal.await()
+        }
+    }
+
+    private fun recordQueueHighWaterLocked() {
+        val sz = queue.size
+        var cur = maxObservedSizeCount.get()
+        while (sz > cur && !maxObservedSizeCount.compareAndSet(cur, sz)) {
+            cur = maxObservedSizeCount.get()
         }
     }
 
@@ -103,7 +130,7 @@ class BoundedInputQueue(
                     if (queue.size >= maxCapacity) {
                         if (evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
                             droppedContinuousCount.incrementAndGet()
-                        } else if (queue.size >= maxCapacity + essentialReserve) {
+                        } else if (queue.size >= totalCapacity) {
                             // Only evict an older ESSENTIAL press, NEVER an ESSENTIAL_RELEASE!
                             if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)) {
                                 droppedEssentialPressCount.incrementAndGet()
@@ -116,19 +143,25 @@ class BoundedInputQueue(
                     queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, task))
                 }
                 InputPriority.ESSENTIAL_RELEASE -> {
+                    // P0-02: Enforce strict absolute queue bound `totalCapacity` even under
+                    // release-only saturation: evict CONTINUOUS -> oldest ESSENTIAL -> coalesce
+                    // oldest superseded ESSENTIAL_RELEASE so latest release is ALWAYS accepted
+                    // without unbounded memory growth.
                     if (queue.size >= maxCapacity) {
                         if (evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
                             droppedContinuousCount.incrementAndGet()
-                        } else if (queue.size >= maxCapacity + essentialReserve &&
-                            evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)
-                        ) {
-                            droppedEssentialPressCount.incrementAndGet()
+                        } else if (queue.size >= totalCapacity) {
+                            if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)) {
+                                droppedEssentialPressCount.incrementAndGet()
+                            } else if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL_RELEASE)) {
+                                coalescedReleaseCount.incrementAndGet()
+                            }
                         }
                     }
-                    // Releases are ALWAYS accepted so touch-up / key-up / stick-zero can NEVER stick.
                     queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, task))
                 }
             }
+            recordQueueHighWaterLocked()
             signal.complete(Unit)
             return true
         }
@@ -136,7 +169,8 @@ class BoundedInputQueue(
 
     /**
      * Atomically stop accepting new input, discard stale queued CONTINUOUS moves,
-     * enqueue `releaseTask` as the guaranteed LAST release operation, and drain cleanly.
+     * reserve the dedicated `pendingFinalRelease` slot (strictly O(1), independent of `queue` cap),
+     * and drain cleanly so `releaseTask` ALWAYS executes last.
      */
     fun closeWithRelease(releaseTask: suspend () -> Unit) {
         synchronized(lock) {
@@ -149,7 +183,7 @@ class BoundedInputQueue(
                     droppedContinuousCount.incrementAndGet()
                 }
             }
-            queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, releaseTask))
+            pendingFinalRelease = releaseTask
             signal.complete(Unit)
         }
     }

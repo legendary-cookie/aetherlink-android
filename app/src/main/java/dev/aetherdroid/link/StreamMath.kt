@@ -1,5 +1,6 @@
 package dev.aetherdroid.link
 
+import java.net.URI
 import kotlin.math.hypot
 import kotlin.math.max
 import kotlin.math.min
@@ -138,26 +139,31 @@ object StreamMath {
     }
 
     /**
-     * Enforces secure transport policy (P1-01):
-     * - Always allows https://
-     * - Allows http:// ONLY for loopback (127.0.0.1 / localhost / [::1]) or Tailscale WireGuard CGNAT (100.64.0.0/10)
-     * - Rejects cleartext http:// to arbitrary LAN/public hosts so bearer tokens cannot leak over unencrypted links.
+     * Enforces secure transport policy (P1-01 / P1-03):
+     * - Parses strictly via `java.net.URI`, rejecting userinfo (`user@host`), missing/ambiguous
+     *   authorities, and schemes other than `http`/`https`.
+     * - Always allows `https://` with a valid host.
+     * - Allows cleartext `http://` ONLY for exact loopback (`127.0.0.1`, `localhost`, `::1`) or
+     *   strict IPv4 Tailscale WireGuard CGNAT (`100.64.0.0/10`, canonical decimal octets).
      */
     fun isTransportAllowed(url: String): Boolean {
-        val trimmed = url.trim().lowercase()
-        if (trimmed.startsWith("https://")) return true
-        if (!trimmed.startsWith("http://")) return false
-        val rest = trimmed.removePrefix("http://")
-        val hostPort = rest.substringBefore('/').substringBefore('?')
-        val host = if (hostPort.startsWith("[")) {
-            hostPort.substringBefore(']') + "]"
-        } else {
-            hostPort.substringBefore(':')
+        val uri = try {
+            URI(url.trim())
+        } catch (_: Throwable) {
+            return false
         }
-        if (host == "127.0.0.1" || host == "localhost" || host == "[::1]") return true
-        // Tailscale WireGuard-encrypted CGNAT range: 100.64.0.0/10 (second octet 64..127)
+        val scheme = uri.scheme?.lowercase() ?: return false
+        if (scheme != "http" && scheme != "https") return false
+        if (uri.rawUserInfo != null) return false
+        val rawHost = uri.host?.lowercase() ?: return false
+        if (rawHost.isBlank()) return false
+        if (scheme == "https") return true
+
+        val host = rawHost.removePrefix("[").removeSuffix("]")
+        if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true
+        // Strict canonical decimal IPv4 check for Tailscale WireGuard CGNAT: 100.64.0.0/10
         val parts = host.split('.')
-        if (parts.size == 4) {
+        if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it in '0'..'9' } && (p.length == 1 || !p.startsWith('0')) }) {
             val a = parts[0].toIntOrNull()
             val b = parts[1].toIntOrNull()
             val c = parts[2].toIntOrNull()

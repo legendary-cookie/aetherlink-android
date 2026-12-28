@@ -1479,7 +1479,7 @@ private fun ImmersiveAndroidStreamScreen(
             streamUrl = audioUrl,
             token = token,
             pinnedCertSha256 = certPin,
-            videoClockProvider = { telemetry.streamClockUs to telemetry.streamElapsedUs },
+            currentVideoClockUsProvider = { telemetry.currentVideoClockUs() },
             onTelemetry = { audioTelemetry = it },
         )
     }
@@ -2279,7 +2279,7 @@ private fun ImmersiveDesktopStreamScreen(
             streamUrl = desktopAudioUrl,
             token = token,
             pinnedCertSha256 = certPin,
-            videoClockProvider = { telemetry.streamClockUs to telemetry.streamElapsedUs },
+            currentVideoClockUsProvider = { telemetry.currentVideoClockUs() },
         )
     }
     DisposableEffect(desktopAudioPlayer) {

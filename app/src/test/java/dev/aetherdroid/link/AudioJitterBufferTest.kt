@@ -6,8 +6,11 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.ServerSocket
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 
 class AudioJitterBufferTest {
     private fun makeHeaderBytes(
@@ -50,6 +53,12 @@ class AudioJitterBufferTest {
 
         val huge = makeHeaderBytes(seq = 8, ptsUs = 0L, payloadLen = 999_999)
         assertNull(AudioJitterBuffer.parseHeader(huge))
+
+        // P2-05: Strict v1 fixed 3,840-byte payload length enforcement
+        val wrongSmall = makeHeaderBytes(seq = 9, ptsUs = 0L, payloadLen = 100)
+        assertNull(AudioJitterBuffer.parseHeader(wrongSmall))
+        val wrongLarge = makeHeaderBytes(seq = 10, ptsUs = 0L, payloadLen = 4096)
+        assertNull(AudioJitterBuffer.parseHeader(wrongLarge))
     }
 
     @Test
@@ -87,5 +96,68 @@ class AudioJitterBufferTest {
         val latest = jb.pop()!!
         val offset = jb.computeAvOffsetMs(videoStartClockUs = latest.ptsUs - 25_000L, elapsedVideoUs = 5_000L)
         assertEquals(20L, offset)
+
+        // P2-05: reset() must clear session timing & statistics completely
+        jb.reset()
+        assertEquals(0, jb.currentDepth())
+        assertEquals(0, jb.droppedOverrunFrames)
+        assertEquals(0, jb.concealedLossFrames)
+        assertEquals(0, jb.receivedFrames)
+        assertEquals(0L, jb.computeAvOffsetMs(1_000_000L))
+    }
+
+    @Test
+    fun bidirectionalAvDriftCorrectionAndContinuousVideoClock() {
+        val jb = AudioJitterBuffer(targetFrames = 2, maxFrames = 6)
+        val basePts = 2_000_000L
+        for (i in 0..3) {
+            jb.push(AudioPacket(AudioFrameHeader(i + 1L, basePts + i * 20_000L, 1, 0, 3840), makeTonePcm(800)))
+        }
+
+        // Video ahead of audio by 100 ms (audio lags -100 ms) -> DROP_ONE
+        assertEquals(AvDriftAction.DROP_ONE, jb.decideDriftAction(basePts + 100_000L))
+        // Audio ahead of video by 100 ms (audio leads +100 ms) -> HOLD_ONE
+        assertEquals(AvDriftAction.HOLD_ONE, jb.decideDriftAction(basePts - 100_000L))
+        // Within +/-60 ms window -> NORMAL
+        assertEquals(AvDriftAction.NORMAL, jb.decideDriftAction(basePts + 25_000L))
+
+        // Continuous video presentation clock advances monotonically between telemetry updates (P1-06)
+        val tel = StreamTelemetry(videoClockAnchorUs = 1_500_000L, videoAnchorMonoNs = 10_000_000_000L)
+        assertEquals(1_550_000L, tel.currentVideoClockUs(10_050_000_000L))
+        assertEquals(1_750_000L, tel.currentVideoClockUs(10_250_000_000L))
+    }
+
+    @Test
+    fun audioStreamPlayerStopTerminatesBlockedNetworkReadPromptly() {
+        val server = ServerSocket(0)
+        val accepted = CountDownLatch(1)
+        val serverThread = Thread {
+            runCatching {
+                val sock = server.accept()
+                accepted.countDown()
+                // Hold connection open after HTTP headers without sending audio payload (simulates stalled stream)
+                val out = sock.getOutputStream()
+                out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.aetherdroid.audio-pcm\r\nX-Aether-Audio-Source: test\r\n\r\n".toByteArray())
+                out.flush()
+                Thread.sleep(10_000L)
+                sock.close()
+            }
+        }.apply { isDaemon = true; start() }
+
+        val player = AudioStreamPlayer(
+            streamUrl = "http://127.0.0.1:${server.localPort}/api/v1/link/desktop/stream.audio",
+            token = "test-token",
+        )
+        try {
+            player.start()
+            assertTrue("expected player to connect to test socket", accepted.await(3, TimeUnit.SECONDS))
+            val t0 = System.nanoTime()
+            player.stop(awaitTimeoutMs = 1500L)
+            val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
+            assertTrue("stop() must terminate stalled read well under 6s socket timeout (took ${elapsedMs}ms)", elapsedMs < 2000L)
+        } finally {
+            runCatching { server.close() }
+            serverThread.interrupt()
+        }
     }
 }
