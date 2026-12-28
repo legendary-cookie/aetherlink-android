@@ -8,7 +8,6 @@ import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class StreamTelemetry(
@@ -24,6 +23,8 @@ data class StreamTelemetry(
     val bitrateKbps: Int = 0,
     val droppedFrames: Int = 0,
     val decoderName: String = "",
+    val streamClockUs: Long = 0L,
+    val streamElapsedUs: Long = 0L,
 )
 
 /**
@@ -70,6 +71,7 @@ class H264StreamPlayer(
     private val height: Int,
     private val onStats: (StreamTelemetry) -> Unit,
     private val onFallbackNeeded: () -> Unit,
+    private val pinnedCertSha256: String? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
@@ -126,7 +128,7 @@ class H264StreamPlayer(
             codec.configure(format, surface, null, 0)
             codec.start()
 
-            conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            conn = PinnedTls.openConnection(streamUrl, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 8000
                 requestMethod = "GET"
@@ -137,6 +139,8 @@ class H264StreamPlayer(
                 return -1L
             }
             val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+            val streamClockUs = conn.getHeaderField("X-Aether-Stream-Clock-Us")?.toLongOrNull() ?: 0L
+            val streamConnectedNs = System.nanoTime()
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
             val nalBuf = ByteArrayOutputStream(64 * 1024)
@@ -199,6 +203,7 @@ class H264StreamPlayer(
                                     frameCount = 0
                                     bytesInWindow = 0L
                                     fpsWindowStart = now
+                                    val elapsedUs = ((System.nanoTime() - streamConnectedNs) / 1000L).coerceAtLeast(0L)
                                     onStats(
                                         StreamTelemetry(
                                             codec = "H.264 HW",
@@ -213,6 +218,8 @@ class H264StreamPlayer(
                                             bitrateKbps = kbps,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = streamClockUs,
+                                            streamElapsedUs = elapsedUs,
                                         )
                                     )
                                     if (now - lastLogMs >= 2000L) {
@@ -223,6 +230,7 @@ class H264StreamPlayer(
                                         )
                                     }
                                 } else if (frameCount == 1 && lastFps == 0) {
+                                    val elapsedUs = ((System.nanoTime() - streamConnectedNs) / 1000L).coerceAtLeast(0L)
                                     onStats(
                                         StreamTelemetry(
                                             codec = "H.264 HW",
@@ -237,6 +245,8 @@ class H264StreamPlayer(
                                             bitrateKbps = 0,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = streamClockUs,
+                                            streamElapsedUs = elapsedUs,
                                         )
                                     )
                                 }
