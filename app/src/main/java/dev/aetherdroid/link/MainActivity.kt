@@ -1560,9 +1560,12 @@ private fun ImmersiveAndroidStreamScreen(
 
             // 3. Full Pro Movable Virtual Gamepad (auto-hidden in ViewOnly / ExternalController / DirectTouch)
             if (inputMode == InputMode.VirtualGamepad) {
-                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right)
+                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right) with cutout safe-area insets
                 Row(
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .displayCutoutPadding()
+                        .padding(start = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("L1", overlayAlpha) {
@@ -1573,7 +1576,10 @@ private fun ImmersiveAndroidStreamScreen(
                     }
                 }
                 Row(
-                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .padding(end = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("R2", overlayAlpha) {
@@ -1584,9 +1590,13 @@ private fun ImmersiveAndroidStreamScreen(
                     }
                 }
 
-                // Subtle Select / Start center-bottom pills
+                // Subtle Select / Start center-bottom pills cleared cleanly above system navigation bar
                 Row(
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ShoulderPill("SELECT", overlayAlpha * 0.85f) {
@@ -1602,6 +1612,8 @@ private fun ImmersiveAndroidStreamScreen(
                     label = "L",
                     modifier = Modifier
                         .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(start = 24.dp, bottom = 22.dp)
                         .offset { IntOffset(stickOffset.x.roundToInt(), stickOffset.y.roundToInt()) },
                     sizeDp = 112.dp * buttonScale,
@@ -1666,6 +1678,8 @@ private fun ImmersiveAndroidStreamScreen(
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(end = 24.dp, bottom = 18.dp)
                         .offset { IntOffset(padOffset.x.roundToInt(), padOffset.y.roundToInt()) }
                         .size(144.dp * buttonScale)
