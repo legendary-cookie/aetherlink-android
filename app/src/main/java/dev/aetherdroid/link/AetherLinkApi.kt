@@ -51,14 +51,21 @@ data class RemoteMonitor(
 class AetherLinkClient(
     private val hostUrl: String,
     private val authToken: String,
+    private val pinnedCertSha256: String? = null,
 ) {
     fun instanceH264Url(id: String, bitrate: Int, size: String? = null): String {
         val base = "$hostUrl/api/v1/instances/$id/stream.h264?bitrate=$bitrate"
         return if (size != null) "$base&size=$size" else base
     }
 
+    fun instanceAudioUrl(id: String): String =
+        "$hostUrl/api/v1/instances/$id/stream.audio"
+
     fun desktopH264Url(monitor: Int, width: Int, height: Int, fps: Int, bitrate: Int): String =
         "$hostUrl/api/v1/link/desktop/stream.h264?monitor=$monitor&width=$width&height=$height&fps=$fps&bitrate=$bitrate"
+
+    fun desktopAudioUrl(): String =
+        "$hostUrl/api/v1/link/desktop/stream.audio"
 
     suspend fun ping(): PingStats = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
@@ -278,17 +285,13 @@ class AetherLinkClient(
 
     suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
 
-    private fun ensureSecureTransport() {
-        if (!StreamMath.isTransportAllowed(hostUrl)) {
-            throw SecurityException("Cleartext HTTP is only allowed over loopback (ADB USB) or Tailscale WireGuard (100.64.0.0/10); use HTTPS for other hosts.")
-        }
-    }
-
     private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
-        ensureSecureTransport()
-        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
+        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
             requestMethod = "GET"
-            if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
+            if (authToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $authToken")
+                setRequestProperty("X-Aether-Nonce", java.util.UUID.randomUUID().toString())
+            }
             connectTimeout = 3000
             readTimeout = 4500
         }
@@ -300,11 +303,11 @@ class AetherLinkClient(
     }
 
     private fun request(method: String, path: String, body: String?, auth: Boolean = true): String {
-        ensureSecureTransport()
-        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
+        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
             requestMethod = method
             if (auth && authToken.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $authToken")
+                setRequestProperty("X-Aether-Nonce", java.util.UUID.randomUUID().toString())
             }
             setRequestProperty("Content-Type", "application/json")
             connectTimeout = 4000
