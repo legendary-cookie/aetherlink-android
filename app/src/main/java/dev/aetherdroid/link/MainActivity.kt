@@ -85,32 +85,32 @@ data class AetherPalette(
 
 private val DarkPalette = AetherPalette(
     isLight = false,
-    bg = Color(0xFF17191E),
-    surface = Color(0xFF22252B),
-    surfaceAlt = Color(0xFF2B2F37),
-    border = Color(0xFF343840),
-    accent = Color(0xFF36A9F4),
-    accentFg = Color(0xFF0A1016),
+    bg = Color(0xFF12151B),
+    surface = Color(0xFF191D25),
+    surfaceAlt = Color(0xFF222733),
+    border = Color(0xFF2A3140),
+    accent = Color(0xFF2E9BFF),
+    accentFg = Color(0xFF081018),
     online = Color(0xFF34D399),
-    warn = Color(0xFFFBBF24),
-    danger = Color(0xFFDC2626),
-    text = Color(0xFFF1F3F5),
-    muted = Color(0xFF9AA3B0),
+    warn = Color(0xFFF5B942),
+    danger = Color(0xFFDC3545),
+    text = Color(0xFFF2F5F9),
+    muted = Color(0xFF8792A4),
 )
 
 private val LightPalette = AetherPalette(
     isLight = true,
-    bg = Color(0xFFF3F5F8),
+    bg = Color(0xFFF4F6F9),
     surface = Color(0xFFFFFFFF),
-    surfaceAlt = Color(0xFFE9EDF3),
-    border = Color(0xFFD3DAE4),
-    accent = Color(0xFF0B74C4),
+    surfaceAlt = Color(0xFFE9EEF5),
+    border = Color(0xFFD0D8E4),
+    accent = Color(0xFF0066CC),
     accentFg = Color(0xFFFFFFFF),
-    online = Color(0xFF15803D),
+    online = Color(0xFF047857),
     warn = Color(0xFFB45309),
     danger = Color(0xFFB91C1C),
-    text = Color(0xFF131720),
-    muted = Color(0xFF5A6577),
+    text = Color(0xFF141923),
+    muted = Color(0xFF5D697E),
 )
 
 private val LocalAetherPalette = staticCompositionLocalOf { DarkPalette }
@@ -119,6 +119,7 @@ enum class InputMode(val label: String) {
     DirectTouch("Touch"),
     VirtualGamepad("Gamepad"),
     Touchpad("Touchpad"),
+    KeyboardMouse("KB + Mouse"),
     ViewOnly("View only"),
     ExternalController("Controller"),
 }
@@ -718,13 +719,13 @@ private fun CompactHomeTab(
                             }
                             Box(
                                 modifier = Modifier
-                                    .align(Alignment.TopStart)
-                                    .padding(4.dp)
+                                    .align(Alignment.BottomStart)
+                                    .padding(5.dp)
                                     .clip(RoundedCornerShape(4.dp))
-                                    .background(Color(0xC814171D))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    .background(Color(0xD60E1116))
+                                    .padding(horizontal = 6.dp, vertical = 2.dp),
                             ) {
-                                Text("LIVE", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                Text("● RUNNING", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
                             }
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1174,10 +1175,10 @@ private fun SessionsTab(
         if (running.isNotEmpty()) {
             item { Text("Active instances", color = p.muted, fontSize = 12.sp, fontWeight = FontWeight.SemiBold) }
             items(running) { inst ->
-                CompactDeviceListRow(
+                    CompactDeviceListRow(
                     icon = Icons.Rounded.SportsEsports,
                     title = inst.name,
-                    subtitle = "H.264 HW · ${inst.width}×${inst.height}",
+                    subtitle = "Ready to play · ${inst.width}×${inst.height}",
                     subtitleColor = p.online,
                     trailingLabel = "Play",
                     onClick = { onStream(inst) },
@@ -1189,11 +1190,10 @@ private fun SessionsTab(
             items(recentSessions) { name ->
                 Surface(
                     color = p.surface,
-                    shape = RoundedCornerShape(8.dp),
-                    border = BorderStroke(1.dp, p.border),
+                    shape = RoundedCornerShape(10.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Text(name, color = p.text, fontSize = 13.sp, modifier = Modifier.padding(11.dp))
+                    Text(name, color = p.text, fontSize = 13.sp, modifier = Modifier.padding(12.dp))
                 }
             }
         }
@@ -1231,12 +1231,11 @@ private fun SettingsTab(
         item {
             Surface(
                 color = p.surface,
-                shape = RoundedCornerShape(9.dp),
-                border = BorderStroke(1.dp, p.border),
+                shape = RoundedCornerShape(12.dp),
                 modifier = Modifier.fillMaxWidth(),
             ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp),
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1373,28 +1372,32 @@ private fun ImmersiveAndroidStreamScreen(
             .apply()
     }
 
-    // Wire external Bluetooth / USB controller events
-    DisposableEffect(inst.id) {
+    // Wire external Bluetooth / USB controller events (strictly blocked in ViewOnly & EditLayout modes!)
+    DisposableEffect(inst.id, inputMode, editLayout) {
         activity.externalKeyHandler = { kc ->
-            val mapped = when (kc) {
-                KeyEvent.KEYCODE_BUTTON_A -> (inst.width * 0.84).toInt() to (inst.height * 0.78).toInt()
-                KeyEvent.KEYCODE_BUTTON_B -> (inst.width * 0.91).toInt() to (inst.height * 0.68).toInt()
-                KeyEvent.KEYCODE_BUTTON_X -> (inst.width * 0.77).toInt() to (inst.height * 0.68).toInt()
-                KeyEvent.KEYCODE_BUTTON_Y -> (inst.width * 0.84).toInt() to (inst.height * 0.58).toInt()
-                KeyEvent.KEYCODE_BUTTON_L1 -> (inst.width * 0.14).toInt() to (inst.height * 0.28).toInt()
-                KeyEvent.KEYCODE_BUTTON_R1 -> (inst.width * 0.86).toInt() to (inst.height * 0.28).toInt()
-                else -> null
-            }
-            if (mapped != null) {
-                scope.launch { runCatching { client.sendTap(inst.id, mapped.first, mapped.second) } }
+            if (inputMode != InputMode.ViewOnly && !editLayout) {
+                val mapped = when (kc) {
+                    KeyEvent.KEYCODE_BUTTON_A -> (inst.width * 0.84).toInt() to (inst.height * 0.78).toInt()
+                    KeyEvent.KEYCODE_BUTTON_B -> (inst.width * 0.91).toInt() to (inst.height * 0.68).toInt()
+                    KeyEvent.KEYCODE_BUTTON_X -> (inst.width * 0.77).toInt() to (inst.height * 0.68).toInt()
+                    KeyEvent.KEYCODE_BUTTON_Y -> (inst.width * 0.84).toInt() to (inst.height * 0.58).toInt()
+                    KeyEvent.KEYCODE_BUTTON_L1 -> (inst.width * 0.14).toInt() to (inst.height * 0.28).toInt()
+                    KeyEvent.KEYCODE_BUTTON_R1 -> (inst.width * 0.86).toInt() to (inst.height * 0.28).toInt()
+                    else -> null
+                }
+                if (mapped != null) {
+                    scope.launch { runCatching { client.sendTap(inst.id, mapped.first, mapped.second) } }
+                }
             }
         }
         activity.externalAxisHandler = { ax, ay ->
-            val cx = (inst.width * 0.16).toInt()
-            val cy = (inst.height * 0.74).toInt()
-            val tx = (cx + (ax * 140f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
-            val ty = (cy + (ay * 140f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-            scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+            if (inputMode != InputMode.ViewOnly && !editLayout) {
+                val cx = (inst.width * 0.16).toInt()
+                val cy = (inst.height * 0.74).toInt()
+                val tx = (cx + (ax * 140f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
+                val ty = (cy + (ay * 140f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
+                scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+            }
         }
         onDispose {
             activity.externalKeyHandler = null
@@ -1525,44 +1528,79 @@ private fun ImmersiveAndroidStreamScreen(
                 Text("$streamState to ${inst.name}…", color = DarkPalette.muted, modifier = Modifier.align(Alignment.Center))
             }
 
-            // 2. Compact Top Status Pill (never blocks game HUD — sleek 28dp translucent capsule)
-            Row(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .padding(top = 6.dp)
-                    .clip(RoundedCornerShape(16.dp))
-                    .background(Color(0xB814171D))
-                    .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
-                    .clickable { showMenu = !showMenu }
-                    .padding(horizontal = 10.dp, vertical = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(7.dp),
-            ) {
-                val dotCol = when (streamState) {
-                    "Live" -> DarkPalette.online
-                    "Reconnecting" -> DarkPalette.warn
-                    else -> DarkPalette.muted
+            // 2. Auto-Hiding Top Session Pill (safe-area protected, collapses to tiny pull handle during play!)
+            var topBarExpanded by remember { mutableStateOf(true) }
+            LaunchedEffect(topBarExpanded, showMenu, editLayout) {
+                if (topBarExpanded && !showMenu && !editLayout) {
+                    delay(3500)
+                    topBarExpanded = false
                 }
-                Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotCol))
-                Text(
-                    if (streamState == "Live") {
-                        val fpsDisp = if (telemetry.fps > 0) "${telemetry.fps} FPS" else quality.label
-                        "${telemetry.height}p · $fpsDisp · ${networkRttMs}ms · ${scaleMode.label}"
-                    } else {
-                        streamState
-                    },
-                    color = DarkPalette.text,
-                    fontSize = 11.sp,
-                    fontWeight = FontWeight.Medium,
-                )
-                Icon(Icons.Rounded.Settings, contentDescription = "Session menu", tint = DarkPalette.text, modifier = Modifier.size(14.dp))
             }
 
-            // 3. Full Pro Movable Virtual Gamepad (auto-hidden in ViewOnly / ExternalController / DirectTouch)
-            if (inputMode == InputMode.VirtualGamepad) {
-                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right)
+            if (topBarExpanded || showMenu || editLayout) {
                 Row(
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(top = 6.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(Color(0xCC12151B))
+                        .border(0.5.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                        .clickable { showMenu = !showMenu }
+                        .padding(horizontal = 11.dp, vertical = 5.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(7.dp),
+                ) {
+                    val dotCol = when (streamState) {
+                        "Live" -> DarkPalette.online
+                        "Reconnecting" -> DarkPalette.warn
+                        else -> DarkPalette.muted
+                    }
+                    Box(modifier = Modifier.size(6.dp).clip(CircleShape).background(dotCol))
+                    Text(
+                        if (streamState == "Live") {
+                            val fpsDisp = if (telemetry.fps > 0) "${telemetry.fps} FPS" else quality.label
+                            "${telemetry.height}p · $fpsDisp · ${networkRttMs}ms · ${scaleMode.label}"
+                        } else {
+                            streamState
+                        },
+                        color = DarkPalette.text,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Medium,
+                    )
+                    Icon(Icons.Rounded.Tune, contentDescription = "Session menu", tint = DarkPalette.text, modifier = Modifier.size(14.dp))
+                }
+            } else {
+                // Whisper-small translucent pull tab so game titles are never covered
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopCenter)
+                        .statusBarsPadding()
+                        .padding(top = 4.dp)
+                        .clip(RoundedCornerShape(999.dp))
+                        .background(Color(0x8812151B))
+                        .clickable { topBarExpanded = true }
+                        .padding(horizontal = 18.dp, vertical = 4.dp),
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .width(26.dp)
+                            .height(3.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(Color.White.copy(alpha = 0.55f))
+                    )
+                }
+            }
+
+            // 3. Full Pro Movable Virtual Gamepad (Display-Cutout & Nav-Bar Safe-Area Protected!)
+            if (inputMode == InputMode.VirtualGamepad) {
+                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right — cutout safe!)
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .displayCutoutPadding()
+                        .padding(start = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("L1", overlayAlpha) {
@@ -1573,7 +1611,10 @@ private fun ImmersiveAndroidStreamScreen(
                     }
                 }
                 Row(
-                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .padding(end = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("R2", overlayAlpha) {
@@ -1584,30 +1625,41 @@ private fun ImmersiveAndroidStreamScreen(
                     }
                 }
 
-                // Subtle Select / Start center-bottom pills
+                // View / Menu pills with guaranteed clearance above Android system gesture / nav bar!
                 Row(
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 26.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    ShoulderPill("SELECT", overlayAlpha * 0.85f) {
+                    ShoulderPill("VIEW", overlayAlpha * 0.85f) {
                         scope.launch { runCatching { client.sendKey(inst.id, 4) } }
                     }
-                    ShoulderPill("START", overlayAlpha * 0.85f) {
+                    ShoulderPill("MENU", overlayAlpha * 0.85f) {
                         scope.launch { runCatching { client.sendKey(inst.id, 82) } }
                     }
                 }
 
-                // REAL MOVABLE LEFT ANALOG STICK (Thumb knob visually tracks finger inside circle!)
+                // REAL MOVABLE LEFT ANALOG STICK (cutout + nav-bar safe)
                 MovableAnalogStick(
                     label = "L",
                     modifier = Modifier
                         .align(Alignment.BottomStart)
+                        .displayCutoutPadding()
+                        .navigationBarsPadding()
                         .padding(start = 24.dp, bottom = 22.dp)
                         .offset { IntOffset(stickOffset.x.roundToInt(), stickOffset.y.roundToInt()) },
                     sizeDp = 112.dp * buttonScale,
                     alpha = overlayAlpha,
                     editLayout = editLayout,
-                    onMoveControl = { stickOffset += it },
+                    onMoveControl = { delta ->
+                        val next = stickOffset + delta
+                        stickOffset = Offset(
+                            next.x.coerceIn(-40f, (containerW * 0.30f).coerceAtLeast(60f)),
+                            next.y.coerceIn(-(containerH * 0.42f).coerceAtLeast(80f), 24f),
+                        )
+                    },
                     onVectorChanged = { nx, ny ->
                         val cx = (inst.width * 0.16).toInt()
                         val cy = (inst.height * 0.74).toInt()
@@ -1662,16 +1714,24 @@ private fun ImmersiveAndroidStreamScreen(
                     )
                 }
 
-                // Right A/B/X/Y Cluster (draggable in editLayout mode!)
+                // Right A/B/X/Y Cluster (cutout + nav-bar safe, draggable in editLayout mode!)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .displayCutoutPadding()
+                        .navigationBarsPadding()
                         .padding(end = 24.dp, bottom = 18.dp)
                         .offset { IntOffset(padOffset.x.roundToInt(), padOffset.y.roundToInt()) }
                         .size(144.dp * buttonScale)
-                        .pointerInput(editLayout) {
+                        .pointerInput(editLayout, containerW, containerH) {
                             if (!editLayout) return@pointerInput
-                            detectDragGestures { _, d -> padOffset += d }
+                            detectDragGestures { _, d ->
+                                val next = padOffset + d
+                                padOffset = Offset(
+                                    next.x.coerceIn(-(containerW * 0.30f).coerceAtLeast(60f), 40f),
+                                    next.y.coerceIn(-(containerH * 0.42f).coerceAtLeast(80f), 24f),
+                                )
+                            }
                         },
                 ) {
                     val btnSz = 46.dp * buttonScale
@@ -1812,12 +1872,68 @@ private fun ImmersiveAndroidStreamScreen(
             }
 
             if (editLayout) {
-                Button(
-                    onClick = { editLayout = false; saveGameProfile() },
-                    shape = RoundedCornerShape(8.dp),
-                    colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.accent, contentColor = DarkPalette.accentFg),
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 14.dp),
-                ) { Text("Save per-game layout", fontWeight = FontWeight.SemiBold) }
+                Surface(
+                    color = Color(0xEB12151B),
+                    shape = RoundedCornerShape(14.dp),
+                    border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.16f)),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .padding(bottom = 26.dp, start = 16.dp, end = 16.dp)
+                        .widthIn(max = 520.dp),
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Text("Size", color = DarkPalette.muted, fontSize = 11.sp)
+                            Slider(
+                                value = buttonScale,
+                                onValueChange = { buttonScale = it },
+                                valueRange = 0.75f..1.35f,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text("Opacity", color = DarkPalette.muted, fontSize = 11.sp)
+                            Slider(
+                                value = overlayAlpha,
+                                onValueChange = { overlayAlpha = it },
+                                valueRange = 0.20f..0.95f,
+                                modifier = Modifier.weight(1f),
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                TextButton(onClick = { showRightStick = false; showDpad = false }) {
+                                    Text("ARPG", color = DarkPalette.text, fontSize = 11.sp)
+                                }
+                                TextButton(onClick = { showRightStick = true; showDpad = true }) {
+                                    Text("FPS", color = DarkPalette.text, fontSize = 11.sp)
+                                }
+                                TextButton(onClick = {
+                                    stickOffset = Offset.Zero
+                                    padOffset = Offset.Zero
+                                    buttonScale = 1.0f
+                                    overlayAlpha = 0.78f
+                                }) {
+                                    Text("Reset", color = DarkPalette.muted, fontSize = 11.sp)
+                                }
+                            }
+                            Button(
+                                onClick = { editLayout = false; saveGameProfile() },
+                                shape = RoundedCornerShape(8.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.accent, contentColor = DarkPalette.accentFg),
+                            ) { Text("Save layout", fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
+                        }
+                    }
+                }
             }
         }
     }
@@ -2128,9 +2244,11 @@ private fun ImmersiveDesktopStreamScreen(
             Row(
                 modifier = Modifier
                     .align(Alignment.TopCenter)
+                    .statusBarsPadding()
+                    .displayCutoutPadding()
                     .padding(top = 6.dp)
                     .clip(RoundedCornerShape(18.dp))
-                    .background(Color(0xC814171D))
+                    .background(Color(0xC812151B))
                     .padding(horizontal = 10.dp, vertical = 3.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
