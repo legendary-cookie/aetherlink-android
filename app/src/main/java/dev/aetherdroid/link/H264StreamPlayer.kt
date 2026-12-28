@@ -158,12 +158,14 @@ class H264StreamPlayer(
                 if (nal.size < 5) return
                 val nalType = nal[4].toInt() and 0x1F
                 if (awaitingIdr) {
-                    if (nalType == 5 || nalType == 7 || nalType == 8) {
+                    if (nalType == 5) {
+                        // Only an actual IDR slice satisfies IDR recovery (P2-10).
                         awaitingIdr = false
-                    } else {
+                    } else if (nalType != 7 && nalType != 8) {
                         droppedFrames++
                         return
                     }
+                    // SPS (7) and PPS (8) pass through as codec config while keeping awaitingIdr = true!
                 }
                 val flags = if (nalType == 7 || nalType == 8) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
                 val tSubmit = System.nanoTime()
@@ -260,9 +262,10 @@ class H264StreamPlayer(
             }
 
             // Strict Annex-B start-code boundary scanner supporting BOTH 3-byte (00 00 01) and 4-byte (00 00 00 01) start codes
-            // with bounded NAL buffer cap (4 MiB) to prevent OOM DoS on malformed streams (DEF-SEC-010 #4).
+            // with bounded NAL buffer cap (4 MiB) and full-NAL discard until next valid start code (DEF-SEC-010 #4 / P2-10).
             val maxNalBytes = 4 * 1024 * 1024
             var zeroCount = 0
+            var discardingOversizedNal = false
             val startTime = System.currentTimeMillis()
             while (running.get()) {
                 val n = input.read(readBuf)
@@ -270,6 +273,22 @@ class H264StreamPlayer(
                 bytesInWindow += n.toLong()
                 for (i in 0 until n) {
                     val b = readBuf[i].toInt() and 0xFF
+                    if (discardingOversizedNal) {
+                        if (b == 0) {
+                            zeroCount++
+                        } else if (b == 1 && zeroCount >= 2) {
+                            discardingOversizedNal = false
+                            nalBuf.reset()
+                            nalBuf.write(0)
+                            nalBuf.write(0)
+                            nalBuf.write(0)
+                            nalBuf.write(1)
+                            zeroCount = 0
+                        } else {
+                            zeroCount = 0
+                        }
+                        continue
+                    }
                     if (b == 0) {
                         zeroCount++
                         nalBuf.write(b)
@@ -293,7 +312,9 @@ class H264StreamPlayer(
                     if (nalBuf.size() > maxNalBytes) {
                         nalBuf.reset()
                         zeroCount = 0
+                        discardingOversizedNal = true
                         awaitingIdr = true
+                        droppedFrames++
                     }
                 }
                 if (!anyFrameRendered && System.currentTimeMillis() - startTime > 3000L) {
