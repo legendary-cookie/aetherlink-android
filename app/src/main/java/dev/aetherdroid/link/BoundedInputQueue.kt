@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicInteger
@@ -66,7 +67,18 @@ class BoundedInputQueue(
         try {
             while (true) {
                 val next = dequeueOrAwait() ?: break
-                runCatching { next.task() }
+                if (next.priority == InputPriority.ESSENTIAL_RELEASE) {
+                    // P2-02: Retry failed essential/final releases (up to 3 attempts) so transient
+                    // network/unacknowledged release errors do not silently leave inputs stuck held.
+                    val delaysMs = longArrayOf(0L, 40L, 100L)
+                    for (attempt in delaysMs.indices) {
+                        if (delaysMs[attempt] > 0L) delay(delaysMs[attempt])
+                        val res = runCatching { next.task() }
+                        if (res.isSuccess) break
+                    }
+                } else {
+                    runCatching { next.task() }
+                }
             }
         } finally {
             scope.cancel()

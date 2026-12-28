@@ -129,4 +129,23 @@ class BoundedInputQueueTest {
         )
         assertEquals("FINAL-RELEASE", delivered.last())
     }
+
+    @Test
+    fun failedEssentialAndFinalReleasesRetryUntilAcknowledged() = runBlocking {
+        val exec = Executors.newSingleThreadExecutor()
+        val queue = BoundedInputQueue(
+            dispatcher = exec.asCoroutineDispatcher(),
+            onCloseDispatcher = { exec.shutdown() },
+        )
+        var attempts = 0
+        var succeeded = false
+        queue.closeWithRelease {
+            attempts++
+            if (attempts < 3) throw IllegalStateException("transient release failure #$attempts")
+            succeeded = true
+        }
+        queue.workerJob.join()
+        assertEquals("final release should retry transient failures", 3, attempts)
+        assertTrue("final release should succeed on retry", succeeded)
+    }
 }

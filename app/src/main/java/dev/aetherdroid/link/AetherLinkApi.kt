@@ -186,9 +186,8 @@ class AetherLinkClient(
     suspend fun releaseInputs(id: String): Boolean = withContext(Dispatchers.IO) {
         val raw = request("POST", "/api/v1/instances/$id/release-inputs", "{}")
         val obj = runCatching { JSONObject(raw) }.getOrNull()
-        // R2-P2-02: Require explicit `released == true` acknowledgement so malformed/empty
-        // responses throw and trigger BoundedInputQueue's release retry.
-        val ok = obj != null && obj.optBoolean("released", false)
+        // P2-02: Require strict JSON boolean `released == true` (reject coerced string `"true"`).
+        val ok = (obj?.opt("released") as? Boolean) == true
         if (!ok) {
             throw IllegalStateException("Remote host did not acknowledge input release for $id")
         }
