@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- AetherLink folded-prism mark with low-latency link signal arc (inside 66dp safe zone) -->
+    <path
+        android:fillColor="#2E9BFF"
+        android:pathData="M50,33 L32,75 L41.5,75 L50,53 L58.5,75 L68,75 Z" />
+    <path
+        android:fillColor="#7CC4FF"
+        android:pathData="M50,33 L58.5,75 L68,75 L54.8,44 Z" />
+    <path
+        android:fillColor="#EBF5FF"
+        android:pathData="M43,62 L57,62 L59.6,68.5 L40.4,68.5 Z" />
+    <!-- Subtle streaming wave arc -->
+    <path
+        android:strokeColor="#34D399"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M65,37 C72,41 76,48 76,56" />
+    <path
+        android:strokeColor="#34D399"
+        android:strokeWidth="3.5"
+        android:strokeLineCap="round"
+        android:pathData="M64,45 C68,47.5 70,51.5 70,56" />
+</vector>

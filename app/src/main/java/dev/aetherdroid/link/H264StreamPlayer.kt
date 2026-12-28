@@ -24,6 +24,8 @@ data class StreamTelemetry(
     val bitrateKbps: Int = 0,
     val droppedFrames: Int = 0,
     val decoderName: String = "",
+    val streamClockUs: Long = 0L,
+    val streamElapsedUs: Long = 0L,
 )
 
 /**
@@ -70,7 +72,12 @@ class H264StreamPlayer(
     private val height: Int,
     private val onStats: (StreamTelemetry) -> Unit,
     private val onFallbackNeeded: () -> Unit,
+    private val pinnedCertSha256: String? = null,
 ) {
+    companion object {
+        /** DEF-SEC-010: Hard cap on unframed Annex-B NAL accumulation to prevent OOM on corrupt streams. */
+        internal const val MAX_NAL_BYTES = 4 * 1024 * 1024
+    }
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
 
@@ -126,7 +133,7 @@ class H264StreamPlayer(
             codec.configure(format, surface, null, 0)
             codec.start()
 
-            conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            conn = PinnedTls.openConnection(streamUrl, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 8000
                 requestMethod = "GET"
@@ -136,6 +143,7 @@ class H264StreamPlayer(
                 onFallbackNeeded()
                 return -1L
             }
+            val serverStreamClockUs = conn.getHeaderField("X-Aether-Stream-Clock-Us")?.toLongOrNull() ?: 0L
             val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
@@ -212,6 +220,8 @@ class H264StreamPlayer(
                                             bitrateKbps = kbps,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = serverStreamClockUs,
+                                            streamElapsedUs = (System.nanoTime() - sessionStartNs) / 1000L,
                                         )
                                     )
                                     if (now - lastLogMs >= 2000L) {
@@ -236,6 +246,8 @@ class H264StreamPlayer(
                                             bitrateKbps = 0,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = serverStreamClockUs,
+                                            streamElapsedUs = (System.nanoTime() - sessionStartNs) / 1000L,
                                         )
                                     )
                                 }
@@ -287,6 +299,12 @@ class H264StreamPlayer(
                     } else {
                         zeroCount = 0
                         nalBuf.write(b)
+                    }
+                    if (nalBuf.size() > MAX_NAL_BYTES) {
+                        nalBuf.reset()
+                        zeroCount = 0
+                        awaitingIdr = true
+                        droppedFrames++
                     }
                 }
                 if (!anyFrameRendered && System.currentTimeMillis() - startTime > 3000L) {
