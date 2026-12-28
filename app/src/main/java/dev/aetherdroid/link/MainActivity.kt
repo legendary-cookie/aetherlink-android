@@ -1705,7 +1705,7 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("L1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) } }
+                        inputQueue.trySend { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) }
                     }
                     ShoulderPill("L2", overlayAlpha) {
                         gpLt = 240; pushGamepadPacket()
@@ -1724,7 +1724,7 @@ private fun ImmersiveAndroidStreamScreen(
                         scope.launch { delay(90); gpRt = 0; pushGamepadPacket() }
                     }
                     ShoulderPill("R1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) } }
+                        inputQueue.trySend { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) }
                     }
                 }
 
@@ -1738,10 +1738,10 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ShoulderPill("SELECT", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 4) } }
+                        inputQueue.trySend { client.sendKey(inst.id, 4) }
                     }
                     ShoulderPill("START", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 82) } }
+                        inputQueue.trySend { client.sendKey(inst.id, 82) }
                     }
                 }
 
@@ -1780,16 +1780,16 @@ private fun ImmersiveAndroidStreamScreen(
                     ) {
                         val b = 30.dp * buttonScale
                         OverlayButton("▲", Alignment.TopCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 19) } }
+                            inputQueue.trySend { client.sendKey(inst.id, 19) }
                         }
                         OverlayButton("▼", Alignment.BottomCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 20) } }
+                            inputQueue.trySend { client.sendKey(inst.id, 20) }
                         }
                         OverlayButton("◀", Alignment.CenterStart, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 21) } }
+                            inputQueue.trySend { client.sendKey(inst.id, 21) }
                         }
                         OverlayButton("▶", Alignment.CenterEnd, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 22) } }
+                            inputQueue.trySend { client.sendKey(inst.id, 22) }
                         }
                     }
                 }
@@ -1967,10 +1967,10 @@ private fun ImmersiveAndroidStreamScreen(
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 4) } } }, modifier = Modifier.size(36.dp)) {
+                                IconButton(onClick = { inputQueue.trySend { client.sendKey(inst.id, 4) } }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = DarkPalette.text)
                                 }
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 3) } } }, modifier = Modifier.size(36.dp)) {
+                                IconButton(onClick = { inputQueue.trySend { client.sendKey(inst.id, 3) } }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.Rounded.Home, contentDescription = "Home", tint = DarkPalette.text)
                                 }
                                 IconButton(onClick = { forcePortrait = !forcePortrait }, modifier = Modifier.size(36.dp)) {
