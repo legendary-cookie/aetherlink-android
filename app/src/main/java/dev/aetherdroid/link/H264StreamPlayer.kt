@@ -11,6 +11,23 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
+/**
+ * Monotonic rendered-frame video clock anchor updated on EVERY released video frame (P2-04).
+ * Allows the 20 ms audio playout loop to extrapolate the video presentation clock smoothly
+ * between rendered frames without 1-second telemetry sawtooth drift.
+ */
+data class VideoClockSnapshot(
+    val serverStartClockUs: Long = 0L,
+    val renderedElapsedUs: Long = 0L,
+    val capturedMonoNs: Long = 0L,
+) {
+    fun currentExpectedElapsedUs(nowMonoNs: Long = System.nanoTime()): Long {
+        if (serverStartClockUs <= 0L || capturedMonoNs <= 0L) return 0L
+        val deltaUs = (nowMonoNs - capturedMonoNs).coerceIn(0L, 2_000_000_000L) / 1000L
+        return renderedElapsedUs + deltaUs
+    }
+}
+
 data class StreamTelemetry(
     val codec: String = "Connecting",
     val fps: Int = 0,
@@ -73,6 +90,7 @@ class H264StreamPlayer(
     private val onStats: (StreamTelemetry) -> Unit,
     private val onFallbackNeeded: () -> Unit,
     private val pinnedCertSha256: String? = null,
+    private val onVideoClockAnchor: (VideoClockSnapshot) -> Unit = {},
 ) {
     companion object {
         /** DEF-SEC-010: Hard cap on unframed Annex-B NAL accumulation to prevent OOM on corrupt streams. */
@@ -195,12 +213,23 @@ class H264StreamPlayer(
                         when {
                             outIdx >= 0 -> {
                                 dec.releaseOutputBuffer(outIdx, true)
+                                val renderedMonoNs = System.nanoTime()
                                 if (!anyFrameRendered) {
-                                    firstFrameMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+                                    firstFrameMs = ((renderedMonoNs - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
                                 }
                                 anyFrameRendered = true
                                 recovery.onFrameDecoded()
-                                lastDecodeMs = ((System.nanoTime() - tSubmit) / 1_000_000L).coerceAtLeast(1L)
+                                val renderedElapsedUs = (renderedMonoNs - sessionStartNs) / 1000L
+                                if (serverStreamClockUs > 0L) {
+                                    onVideoClockAnchor(
+                                        VideoClockSnapshot(
+                                            serverStartClockUs = serverStreamClockUs,
+                                            renderedElapsedUs = renderedElapsedUs,
+                                            capturedMonoNs = renderedMonoNs,
+                                        ),
+                                    )
+                                }
+                                lastDecodeMs = ((renderedMonoNs - tSubmit) / 1_000_000L).coerceAtLeast(1L)
                                 frameCount++
                                 val now = System.currentTimeMillis()
                                 if (now - fpsWindowStart >= 1000L) {

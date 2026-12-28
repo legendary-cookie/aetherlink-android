@@ -1450,16 +1450,15 @@ private fun ImmersiveAndroidStreamScreen(
 
     var audioTelemetry by remember { mutableStateOf(AudioTelemetry()) }
     var audioMuted by remember { mutableStateOf(false) }
-    val latestTelemetry = remember { java.util.concurrent.atomic.AtomicReference(StreamTelemetry()) }
-    LaunchedEffect(telemetry) { latestTelemetry.set(telemetry) }
+    val videoClockRef = remember { java.util.concurrent.atomic.AtomicReference(VideoClockSnapshot()) }
     val audioPlayer = remember(inst.id, token, pinnedCertSha256) {
         AudioStreamPlayer(
             streamUrl = client.instanceAudioUrl(inst.id),
             token = token,
             pinnedCertSha256 = pinnedCertSha256,
             videoClockProvider = {
-                val t = latestTelemetry.get()
-                t.streamClockUs to t.streamElapsedUs
+                val snap = videoClockRef.get()
+                snap.serverStartClockUs to snap.currentExpectedElapsedUs()
             },
             onTelemetry = { audioTelemetry = it },
         )
@@ -1476,12 +1475,12 @@ private fun ImmersiveAndroidStreamScreen(
     // external controller, Back/Home, and Clipboard actions.
     fun enqueueInput(priority: InputPriority = InputPriority.ESSENTIAL, block: suspend () -> Unit) {
         if (inputMode == InputMode.ViewOnly || editLayout) return
-        inputQueue.enqueue(priority, block)
+        inputQueue.enqueue(priority, null, block)
     }
 
     LaunchedEffect(inputMode) {
         if (inputMode == InputMode.ViewOnly) {
-            inputQueue.enqueue(InputPriority.ESSENTIAL_RELEASE) { client.releaseInputs(inst.id) }
+            inputQueue.enqueue(InputPriority.ESSENTIAL_RELEASE, "release-all") { client.releaseInputs(inst.id) }
         }
     }
 
@@ -1596,7 +1595,7 @@ private fun ImmersiveAndroidStreamScreen(
                                 val p1 = StreamMath.mapScreenToGuest(s.x, s.y, videoBox, inst.width, inst.height)
                                 val p2 = StreamMath.mapScreenToGuest(e.x, e.y, videoBox, inst.width, inst.height)
                                 if (p1 != null && p2 != null) {
-                                    inputQueue.enqueue(InputPriority.ESSENTIAL_RELEASE) {
+                                    inputQueue.enqueue(InputPriority.ESSENTIAL) {
                                         client.sendSwipe(inst.id, p1.first, p1.second, p2.first, p2.second)
                                     }
                                 }
@@ -1629,6 +1628,7 @@ private fun ImmersiveAndroidStreamScreen(
                                             },
                                             onFallbackNeeded = { useJpegFallback = true },
                                             pinnedCertSha256 = pinnedCertSha256,
+                                            onVideoClockAnchor = { anchor -> videoClockRef.set(anchor) },
                                         ).also { it.start() }
                                     }
                                     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
@@ -2266,16 +2266,15 @@ private fun ImmersiveDesktopStreamScreen(
     var denied by remember { mutableStateOf(false) }
     var telemetry by remember { mutableStateOf(StreamTelemetry()) }
     var desktopAudioMuted by remember { mutableStateOf(false) }
-    val latestDesktopTelemetry = remember { java.util.concurrent.atomic.AtomicReference(StreamTelemetry()) }
-    LaunchedEffect(telemetry) { latestDesktopTelemetry.set(telemetry) }
+    val desktopVideoClockRef = remember { java.util.concurrent.atomic.AtomicReference(VideoClockSnapshot()) }
     val desktopAudioPlayer = remember(token, pinnedCertSha256) {
         AudioStreamPlayer(
             streamUrl = client.desktopAudioUrl(),
             token = token,
             pinnedCertSha256 = pinnedCertSha256,
             videoClockProvider = {
-                val t = latestDesktopTelemetry.get()
-                t.streamClockUs to t.streamElapsedUs
+                val snap = desktopVideoClockRef.get()
+                snap.serverStartClockUs to snap.currentExpectedElapsedUs()
             },
         )
     }
@@ -2367,6 +2366,7 @@ private fun ImmersiveDesktopStreamScreen(
                                             onStats = { telemetry = it },
                                             onFallbackNeeded = { useFallback = true },
                                             pinnedCertSha256 = pinnedCertSha256,
+                                            onVideoClockAnchor = { anchor -> desktopVideoClockRef.set(anchor) },
                                         ).also { it.start() }
                                     }
                                     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}

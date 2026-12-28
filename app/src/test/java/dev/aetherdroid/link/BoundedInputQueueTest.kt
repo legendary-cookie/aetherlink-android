@@ -86,4 +86,47 @@ class BoundedInputQueueTest {
         val actualReleases = delivered.filter { it.startsWith("RELEASE-") || it == "FINAL-RELEASE" }
         assertEquals(expectedReleases, actualReleases)
     }
+
+    @Test
+    fun releaseQueueIsStrictlyBoundedCoalescesDuplicatesAndAlwaysRunsFinalRelease() = runBlocking {
+        val exec = Executors.newSingleThreadExecutor()
+        val queue = BoundedInputQueue(
+            dispatcher = exec.asCoroutineDispatcher(),
+            maxCapacity = 4,
+            essentialReserve = 4,
+            releaseReserve = 4,
+            onCloseDispatcher = { exec.shutdown() },
+        )
+
+        val delivered = Collections.synchronizedList(mutableListOf<String>())
+        val gate = CountDownLatch(1)
+
+        queue.enqueue(InputPriority.ESSENTIAL) {
+            delivered.add("BLOCKER")
+            gate.await(5, TimeUnit.SECONDS)
+        }
+        // Coalesced redundant releases share one slot
+        for (i in 1..20) {
+            queue.enqueue(InputPriority.ESSENTIAL_RELEASE, "stick-zero") {
+                delivered.add("COALESCED-$i")
+            }
+        }
+        // Unique release flood strictly bounded by hardBound (12)
+        for (i in 1..40) {
+            queue.enqueue(InputPriority.ESSENTIAL_RELEASE, "rel-$i") {
+                delivered.add("REL-$i")
+            }
+        }
+        queue.closeWithRelease { delivered.add("FINAL-RELEASE") }
+        gate.countDown()
+        queue.workerJob.join()
+
+        assertTrue("redundant stick-zero releases must coalesce", queue.coalescedReleases >= 19)
+        assertTrue("release flood must respect hardBound", queue.droppedReleases > 0)
+        assertTrue(
+            "delivered queued items (excluding blocker & final release) must not exceed hardBound",
+            delivered.count { it.startsWith("REL-") || it.startsWith("COALESCED-") } <= queue.hardBound,
+        )
+        assertEquals("FINAL-RELEASE", delivered.last())
+    }
 }

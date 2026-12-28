@@ -88,4 +88,17 @@ class AudioJitterBufferTest {
         val offset = jb.computeAvOffsetMs(videoStartClockUs = latest.ptsUs - 25_000L, elapsedVideoUs = 5_000L)
         assertEquals(20L, offset)
     }
+
+    @Test
+    fun videoClockSnapshotExtrapolatesMonotonicallyBetweenRenderedFrames() {
+        val anchor = VideoClockSnapshot(
+            serverStartClockUs = 1_000_000L,
+            renderedElapsedUs = 500_000L,
+            capturedMonoNs = 10_000_000_000L,
+        )
+        // 250 ms later (before next telemetry tick), video clock smoothly advances +250,000 us
+        assertEquals(750_000L, anchor.currentExpectedElapsedUs(10_250_000_000L))
+        // Stalled video stream clamps extrapolation to +2s rather than drifting forever
+        assertEquals(2_500_000L, anchor.currentExpectedElapsedUs(20_000_000_000L))
+    }
 }
