@@ -68,7 +68,7 @@ class StreamMathTest {
         assertTrue(StreamMath.isTransportAllowed("https://remote.aetherdroid.dev"))
         assertTrue(StreamMath.isTransportAllowed("http://127.0.0.1:47290"))
         assertTrue(StreamMath.isTransportAllowed("http://localhost:47290"))
-        assertTrue(StreamMath.isTransportAllowed("http://100.85.14.94:47290"))
+        assertTrue(StreamMath.isTransportAllowed("http://100.64.0.10:47290"))
         assertTrue(!StreamMath.isTransportAllowed("http://192.168.1.50:47290"))
         assertTrue(!StreamMath.isTransportAllowed("http://example.com:47290"))
     }
