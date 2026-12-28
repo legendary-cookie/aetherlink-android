@@ -51,6 +51,8 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -63,6 +65,12 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
+import java.util.concurrent.Executors
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlin.math.roundToInt
@@ -717,15 +725,38 @@ internal fun CompactHomeTab(
                             } else {
                                 Icon(Icons.Rounded.PhoneAndroid, contentDescription = null, tint = p.muted, modifier = Modifier.size(26.dp))
                             }
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.BottomStart)
-                                    .padding(5.dp)
-                                    .clip(RoundedCornerShape(4.dp))
-                                    .background(Color(0xD60E1116))
-                                    .padding(horizontal = 6.dp, vertical = 2.dp),
-                            ) {
-                                Text("● RUNNING", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                            val highFontScale = LocalDensity.current.fontScale >= 1.25f
+                            if (highFontScale) {
+                                // Compact non-crowding status dot at 125%-200% font scale (Agent 4 Visual QA fix)
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(6.dp)
+                                        .size(18.dp)
+                                        .clip(CircleShape)
+                                        .background(Color(0xD60E1116))
+                                        .semantics { contentDescription = "Running" },
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(Color(0xFF34D399)),
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.BottomStart)
+                                        .padding(5.dp)
+                                        .clip(RoundedCornerShape(4.dp))
+                                        .background(Color(0xD60E1116))
+                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                        .semantics { contentDescription = "Running" },
+                                ) {
+                                    Text("● RUNNING", color = Color(0xFF34D399), fontSize = 9.sp, fontWeight = FontWeight.Bold)
+                                }
                             }
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
@@ -1372,6 +1403,58 @@ private fun ImmersiveAndroidStreamScreen(
             .apply()
     }
 
+    // Agent 2 Phase 3: Dedicated non-cancellable single-threaded FIFO input queue so touch/gamepad
+    // events never reorder and releaseInputs(inst.id) always drains LAST on dispose.
+    val inputDispatcher = remember(inst.id) {
+        Executors.newSingleThreadExecutor { r ->
+            Thread(r, "AetherLink-InputFIFO").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+    }
+    val inputScope = remember(inst.id) { CoroutineScope(SupervisorJob() + inputDispatcher) }
+    val inputQueue = remember(inst.id) {
+        val ch = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+        inputScope.launch {
+            try {
+                for (task in ch) {
+                    runCatching { task() }
+                }
+            } finally {
+                inputScope.cancel()
+                inputDispatcher.close()
+            }
+        }
+        ch
+    }
+
+    // Agent 2 Phase 3 + Codex P1-02: Single FIFO input gate enforcing ViewOnly & EditLayout blocks
+    // across touch, virtual gamepad, external controller, Back/Home, and Clipboard actions.
+    fun enqueueInput(block: suspend () -> Unit) {
+        if (inputMode == InputMode.ViewOnly || editLayout) return
+        inputQueue.trySend(block)
+    }
+
+    LaunchedEffect(inputMode) {
+        if (inputMode == InputMode.ViewOnly) {
+            inputQueue.trySend { client.releaseInputs(inst.id) }
+        }
+    }
+
+    LaunchedEffect(inst.id, streamState) {
+        while (streamState == "Live") {
+            delay(4000)
+            val total = (telemetry.fps.coerceAtLeast(1) * 4) + telemetry.droppedFrames
+            val loss = (telemetry.droppedFrames.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f)
+            runCatching { client.reportStreamQuality(inst.id, networkRttMs.toInt(), loss) }
+        }
+    }
+
+    DisposableEffect(inst.id) {
+        onDispose {
+            inputQueue.trySend { client.releaseInputs(inst.id) }
+            inputQueue.close()
+        }
+    }
+
     // Wire external Bluetooth / USB controller events (strictly blocked in ViewOnly & EditLayout modes!)
     DisposableEffect(inst.id, inputMode, editLayout) {
         activity.externalKeyHandler = { kc ->
@@ -1386,7 +1469,7 @@ private fun ImmersiveAndroidStreamScreen(
                     else -> null
                 }
                 if (mapped != null) {
-                    scope.launch { runCatching { client.sendTap(inst.id, mapped.first, mapped.second) } }
+                    inputQueue.trySend { client.sendTap(inst.id, mapped.first, mapped.second) }
                 }
             }
         }
@@ -1396,7 +1479,7 @@ private fun ImmersiveAndroidStreamScreen(
                 val cy = (inst.height * 0.74).toInt()
                 val tx = (cx + (ax * 140f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
                 val ty = (cy + (ay * 140f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-                scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+                inputQueue.trySend { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) }
             }
         }
         onDispose {
@@ -1452,7 +1535,7 @@ private fun ImmersiveAndroidStreamScreen(
                     if (editLayout || inputMode == InputMode.ViewOnly) return@pointerInput
                     detectTapGestures { offset ->
                         StreamMath.mapScreenToGuest(offset.x, offset.y, videoBox, inst.width, inst.height)?.let { (x, y) ->
-                            scope.launch { runCatching { client.sendTap(inst.id, x, y) } }
+                            inputQueue.trySend { client.sendTap(inst.id, x, y) }
                         }
                     }
                 }
@@ -1468,7 +1551,7 @@ private fun ImmersiveAndroidStreamScreen(
                                 val p1 = StreamMath.mapScreenToGuest(s.x, s.y, videoBox, inst.width, inst.height)
                                 val p2 = StreamMath.mapScreenToGuest(e.x, e.y, videoBox, inst.width, inst.height)
                                 if (p1 != null && p2 != null) {
-                                    scope.launch { runCatching { client.sendSwipe(inst.id, p1.first, p1.second, p2.first, p2.second) } }
+                                    inputQueue.trySend { client.sendSwipe(inst.id, p1.first, p1.second, p2.first, p2.second) }
                                 }
                             }
                             dragStart = null
@@ -1604,10 +1687,10 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("L1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) }
                     }
                     ShoulderPill("L2", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.22).toInt(), (inst.height * 0.25).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.22).toInt(), (inst.height * 0.25).toInt()) }
                     }
                 }
                 Row(
@@ -1618,10 +1701,10 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("R2", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.78).toInt(), (inst.height * 0.25).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.78).toInt(), (inst.height * 0.25).toInt()) }
                     }
                     ShoulderPill("R1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) }
                     }
                 }
 
@@ -1634,10 +1717,10 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ShoulderPill("VIEW", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 4) } }
+                        enqueueInput { client.sendKey(inst.id, 4) }
                     }
                     ShoulderPill("MENU", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 82) } }
+                        enqueueInput { client.sendKey(inst.id, 82) }
                     }
                 }
 
@@ -1665,7 +1748,7 @@ private fun ImmersiveAndroidStreamScreen(
                         val cy = (inst.height * 0.74).toInt()
                         val tx = (cx + (nx * 165f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
                         val ty = (cy + (ny * 165f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-                        scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 110) } }
+                        enqueueInput { client.sendSwipe(inst.id, cx, cy, tx, ty, 110) }
                     },
                 )
 
@@ -1679,16 +1762,16 @@ private fun ImmersiveAndroidStreamScreen(
                     ) {
                         val b = 30.dp * buttonScale
                         OverlayButton("▲", Alignment.TopCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 19) } }
+                            enqueueInput { client.sendKey(inst.id, 19) }
                         }
                         OverlayButton("▼", Alignment.BottomCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 20) } }
+                            enqueueInput { client.sendKey(inst.id, 20) }
                         }
                         OverlayButton("◀", Alignment.CenterStart, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 21) } }
+                            enqueueInput { client.sendKey(inst.id, 21) }
                         }
                         OverlayButton("▶", Alignment.CenterEnd, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 22) } }
+                            enqueueInput { client.sendKey(inst.id, 22) }
                         }
                     }
                 }
@@ -1709,7 +1792,7 @@ private fun ImmersiveAndroidStreamScreen(
                             val cy = (inst.height * 0.50).toInt()
                             val tx = (cx + (nx * 180f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
                             val ty = (cy + (ny * 150f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-                            scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+                            enqueueInput { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) }
                         },
                     )
                 }
@@ -1736,16 +1819,16 @@ private fun ImmersiveAndroidStreamScreen(
                 ) {
                     val btnSz = 46.dp * buttonScale
                     OverlayButton("Y", Alignment.TopCenter, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.58).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.58).toInt()) }
                     }
                     OverlayButton("X", Alignment.CenterStart, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.76).toInt(), (inst.height * 0.68).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.76).toInt(), (inst.height * 0.68).toInt()) }
                     }
                     OverlayButton("B", Alignment.CenterEnd, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.92).toInt(), (inst.height * 0.68).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.92).toInt(), (inst.height * 0.68).toInt()) }
                     }
                     OverlayButton("A", Alignment.BottomCenter, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.78).toInt()) } }
+                        enqueueInput { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.78).toInt()) }
                     }
                 }
             }
@@ -1837,25 +1920,35 @@ private fun ImmersiveAndroidStreamScreen(
                         }
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
+                            val inputAllowed = inputMode != InputMode.ViewOnly && !editLayout
                             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 4) } } }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = DarkPalette.text)
+                                IconButton(
+                                    enabled = inputAllowed,
+                                    onClick = { enqueueInput { client.sendKey(inst.id, 4) } },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = if (inputAllowed) DarkPalette.text else DarkPalette.muted.copy(alpha = 0.45f))
                                 }
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 3) } } }, modifier = Modifier.size(36.dp)) {
-                                    Icon(Icons.Rounded.Home, contentDescription = "Home", tint = DarkPalette.text)
+                                IconButton(
+                                    enabled = inputAllowed,
+                                    onClick = { enqueueInput { client.sendKey(inst.id, 3) } },
+                                    modifier = Modifier.size(36.dp),
+                                ) {
+                                    Icon(Icons.Rounded.Home, contentDescription = "Home", tint = if (inputAllowed) DarkPalette.text else DarkPalette.muted.copy(alpha = 0.45f))
                                 }
                                 IconButton(onClick = { forcePortrait = !forcePortrait }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.Rounded.ScreenRotation, contentDescription = "Rotate", tint = DarkPalette.accent)
                                 }
                                 IconButton(
+                                    enabled = inputAllowed,
                                     onClick = {
                                         val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                                         val txt = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
-                                        if (txt.isNotBlank()) scope.launch { runCatching { client.sendClipboard(inst.id, txt) } }
+                                        if (txt.isNotBlank()) enqueueInput { client.sendClipboard(inst.id, txt) }
                                     },
                                     modifier = Modifier.size(36.dp),
                                 ) {
-                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Sync clipboard", tint = DarkPalette.text)
+                                    Icon(Icons.Rounded.ContentPaste, contentDescription = "Sync clipboard", tint = if (inputAllowed) DarkPalette.text else DarkPalette.muted.copy(alpha = 0.45f))
                                 }
                                 IconButton(onClick = { editLayout = !editLayout; showMenu = false }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.Rounded.OpenWith, contentDescription = "Reposition controls", tint = if (editLayout) DarkPalette.accent else DarkPalette.text)

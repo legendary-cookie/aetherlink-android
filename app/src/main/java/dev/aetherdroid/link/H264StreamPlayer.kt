@@ -3,6 +3,7 @@ package dev.aetherdroid.link
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Log
 import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -17,7 +18,44 @@ data class StreamTelemetry(
     val width: Int = 1280,
     val height: Int = 720,
     val connected: Boolean = false,
+    val recoveryCount: Int = 0,
+    val connectMs: Long = 0,
+    val firstFrameMs: Long = 0,
+    val bitrateKbps: Int = 0,
+    val droppedFrames: Int = 0,
+    val decoderName: String = "",
 )
+
+/**
+ * Clean-room tiered decoder recovery state machine mirroring `aetherdroid_link::streaming::DecoderRecoveryMachine`:
+ * 1..2 -> flush & await next IDR, 3..4 -> restart MediaCodec, 5+ -> exponential reconnect backoff (250..5000 ms).
+ */
+internal class CodecRecoveryPolicy(private val maxAttempts: Int = 8) {
+    enum class Action { FLUSH_AND_WAIT_IDR, RESTART_DECODER, RECONNECT_BACKOFF, GIVE_UP }
+
+    private var consecutiveErrors = 0
+    var totalRecoveries: Int = 0
+        private set
+
+    fun onFrameDecoded() {
+        consecutiveErrors = 0
+    }
+
+    fun onError(): Pair<Action, Long> {
+        consecutiveErrors++
+        totalRecoveries++
+        if (consecutiveErrors > maxAttempts) return Action.GIVE_UP to 0L
+        return when (consecutiveErrors) {
+            1, 2 -> Action.FLUSH_AND_WAIT_IDR to 0L
+            3, 4 -> Action.RESTART_DECODER to 0L
+            else -> {
+                val shift = (consecutiveErrors - 5).coerceAtMost(4)
+                val backoff = (250L shl shift).coerceAtMost(5000L)
+                Action.RECONNECT_BACKOFF to backoff
+            }
+        }
+    }
+}
 
 /**
  * Hardware-accelerated Annex-B H.264 stream decoder backed by Android MediaCodec -> SurfaceView.
@@ -50,24 +88,41 @@ class H264StreamPlayer(
         worker = null
     }
 
+    private val recovery = CodecRecoveryPolicy()
+
     private fun runLoop() {
         while (running.get()) {
-            val shouldRetry = runSingleSession()
-            if (!shouldRetry || !running.get()) break
-            runCatching { Thread.sleep(800) }
+            val backoffMs = runSingleSession()
+            if (backoffMs < 0L || !running.get()) break
+            if (backoffMs > 0L) {
+                runCatching { Thread.sleep(backoffMs) }
+            }
         }
     }
 
-    private fun runSingleSession(): Boolean {
+    private fun configureLowLatencyFormat(): MediaFormat {
+        return MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height).apply {
+            setInteger(MediaFormat.KEY_PRIORITY, 0) // Real-time decoder priority
+            setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE.toInt())
+            if (Build.VERSION.SDK_INT >= 30) {
+                setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            }
+        }
+    }
+
+    private fun runSingleSession(): Long {
         var codec: MediaCodec? = null
         var conn: HttpURLConnection? = null
         var anyFrameRendered = false
         try {
-            val format = MediaFormat.createVideoFormat(MediaFormat.MIMETYPE_VIDEO_AVC, width, height)
-            if (Build.VERSION.SDK_INT >= 30) {
-                format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+            if (!StreamMath.isTransportAllowed(streamUrl)) {
+                onFallbackNeeded()
+                return -1L
             }
+            val sessionStartNs = System.nanoTime()
+            val format = configureLowLatencyFormat()
             codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val hwName = runCatching { codec.name }.getOrDefault("MediaCodec")
             codec.configure(format, surface, null, 0)
             codec.start()
 
@@ -79,57 +134,127 @@ class H264StreamPlayer(
             }
             if (conn.responseCode !in 200..299) {
                 onFallbackNeeded()
-                return false
+                return -1L
             }
+            val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
             val nalBuf = ByteArrayOutputStream(64 * 1024)
             val readBuf = ByteArray(16 * 1024)
             var frameCount = 0
+            var bytesInWindow = 0L
+            var droppedFrames = 0
+            var firstFrameMs = 0L
             var fpsWindowStart = System.currentTimeMillis()
+            var lastLogMs = fpsWindowStart
             var lastFps = 0
             var lastDecodeMs = 0L
             var curW = width
             var curH = height
+            var awaitingIdr = false
             val info = MediaCodec.BufferInfo()
 
             fun flushNal(nal: ByteArray) {
                 if (nal.size < 5) return
                 val nalType = nal[4].toInt() and 0x1F
+                if (awaitingIdr) {
+                    if (nalType == 5 || nalType == 7 || nalType == 8) {
+                        awaitingIdr = false
+                    } else {
+                        droppedFrames++
+                        return
+                    }
+                }
                 val flags = if (nalType == 7 || nalType == 8) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
                 val tSubmit = System.nanoTime()
-                val inIdx = codec.dequeueInputBuffer(10_000)
-                if (inIdx >= 0) {
-                    val ib = codec.getInputBuffer(inIdx)
-                    ib?.clear()
-                    ib?.put(nal)
-                    codec.queueInputBuffer(inIdx, 0, nal.size, System.nanoTime() / 1000L, flags)
-                }
-                while (running.get()) {
-                    val outIdx = codec.dequeueOutputBuffer(info, 2_000)
-                    when {
-                        outIdx >= 0 -> {
-                            codec.releaseOutputBuffer(outIdx, true)
-                            anyFrameRendered = true
-                            lastDecodeMs = ((System.nanoTime() - tSubmit) / 1_000_000L).coerceAtLeast(1L)
-                            frameCount++
-                            val now = System.currentTimeMillis()
-                            if (now - fpsWindowStart >= 1000L) {
-                                lastFps = frameCount
-                                frameCount = 0
-                                fpsWindowStart = now
-                                onStats(StreamTelemetry("H.264 HW", lastFps, lastDecodeMs, curW, curH, true))
-                            } else if (frameCount == 1 && lastFps == 0) {
-                                // Report connected immediately with honest 0 FPS until 1st measurement window completes
-                                onStats(StreamTelemetry("H.264 HW", 0, lastDecodeMs, curW, curH, true))
+                val dec = codec ?: return
+                try {
+                    val inIdx = dec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val ib = dec.getInputBuffer(inIdx)
+                        ib?.clear()
+                        ib?.put(nal)
+                        dec.queueInputBuffer(inIdx, 0, nal.size, System.nanoTime() / 1000L, flags)
+                    } else {
+                        droppedFrames++
+                    }
+                    while (running.get()) {
+                        val outIdx = dec.dequeueOutputBuffer(info, 2_000)
+                        when {
+                            outIdx >= 0 -> {
+                                dec.releaseOutputBuffer(outIdx, true)
+                                if (!anyFrameRendered) {
+                                    firstFrameMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+                                }
+                                anyFrameRendered = true
+                                recovery.onFrameDecoded()
+                                lastDecodeMs = ((System.nanoTime() - tSubmit) / 1_000_000L).coerceAtLeast(1L)
+                                frameCount++
+                                val now = System.currentTimeMillis()
+                                if (now - fpsWindowStart >= 1000L) {
+                                    val elapsedMs = (now - fpsWindowStart).coerceAtLeast(1L)
+                                    lastFps = frameCount
+                                    val kbps = ((bytesInWindow * 8L) / elapsedMs).toInt()
+                                    frameCount = 0
+                                    bytesInWindow = 0L
+                                    fpsWindowStart = now
+                                    onStats(
+                                        StreamTelemetry(
+                                            codec = "H.264 HW",
+                                            fps = lastFps,
+                                            decodeMs = lastDecodeMs,
+                                            width = curW,
+                                            height = curH,
+                                            connected = true,
+                                            recoveryCount = recovery.totalRecoveries,
+                                            connectMs = connectMs,
+                                            firstFrameMs = firstFrameMs,
+                                            bitrateKbps = kbps,
+                                            droppedFrames = droppedFrames,
+                                            decoderName = hwName,
+                                        )
+                                    )
+                                    if (now - lastLogMs >= 2000L) {
+                                        lastLogMs = now
+                                        Log.i(
+                                            "AetherLinkStream",
+                                            "LIVE decoder=$hwName res=${curW}x${curH} fps=$lastFps kbps=$kbps connect_ms=$connectMs first_frame_ms=$firstFrameMs decode_ms=$lastDecodeMs drops=$droppedFrames recoveries=${recovery.totalRecoveries}",
+                                        )
+                                    }
+                                } else if (frameCount == 1 && lastFps == 0) {
+                                    onStats(
+                                        StreamTelemetry(
+                                            codec = "H.264 HW",
+                                            fps = 0,
+                                            decodeMs = lastDecodeMs,
+                                            width = curW,
+                                            height = curH,
+                                            connected = true,
+                                            recoveryCount = recovery.totalRecoveries,
+                                            connectMs = connectMs,
+                                            firstFrameMs = firstFrameMs,
+                                            bitrateKbps = 0,
+                                            droppedFrames = droppedFrames,
+                                            decoderName = hwName,
+                                        )
+                                    )
+                                }
                             }
+                            outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                                val of = dec.outputFormat
+                                curW = of.getInteger(MediaFormat.KEY_WIDTH)
+                                curH = of.getInteger(MediaFormat.KEY_HEIGHT)
+                            }
+                            else -> break
                         }
-                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
-                            val of = codec.outputFormat
-                            curW = of.getInteger(MediaFormat.KEY_WIDTH)
-                            curH = of.getInteger(MediaFormat.KEY_HEIGHT)
-                        }
-                        else -> break
+                    }
+                } catch (ce: MediaCodec.CodecException) {
+                    val (action, _) = recovery.onError()
+                    if (ce.isTransient || action == CodecRecoveryPolicy.Action.FLUSH_AND_WAIT_IDR) {
+                        runCatching { dec.flush() }
+                        awaitingIdr = true
+                    } else {
+                        throw ce
                     }
                 }
             }
@@ -140,6 +265,7 @@ class H264StreamPlayer(
             while (running.get()) {
                 val n = input.read(readBuf)
                 if (n <= 0) break
+                bytesInWindow += n.toLong()
                 for (i in 0 until n) {
                     val b = readBuf[i].toInt() and 0xFF
                     if (b == 0) {
@@ -165,24 +291,32 @@ class H264StreamPlayer(
                 }
                 if (!anyFrameRendered && System.currentTimeMillis() - startTime > 3000L) {
                     onFallbackNeeded()
-                    return false
+                    return -1L
                 }
             }
             if (!anyFrameRendered && running.get()) {
                 onFallbackNeeded()
-                return false
+                return -1L
             }
-            // Normal EOF after active stream: trigger automatic reconnect
-            return running.get()
+            return if (running.get()) 400L else -1L
         } catch (_: Throwable) {
             if (running.get()) {
                 if (!anyFrameRendered) {
                     onFallbackNeeded()
-                    return false
+                    return -1L
                 }
-                return true
+                val (action, backoffMs) = recovery.onError()
+                return when (action) {
+                    CodecRecoveryPolicy.Action.GIVE_UP -> {
+                        onFallbackNeeded()
+                        -1L
+                    }
+                    CodecRecoveryPolicy.Action.FLUSH_AND_WAIT_IDR,
+                    CodecRecoveryPolicy.Action.RESTART_DECODER -> 200L
+                    CodecRecoveryPolicy.Action.RECONNECT_BACKOFF -> backoffMs
+                }
             }
-            return false
+            return -1L
         } finally {
             runCatching { conn?.disconnect() }
             runCatching { codec?.stop() }
