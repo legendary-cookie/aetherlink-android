@@ -3,6 +3,7 @@ package dev.aetherdroid.link
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.Build
+import android.util.Log
 import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
@@ -18,6 +19,11 @@ data class StreamTelemetry(
     val height: Int = 720,
     val connected: Boolean = false,
     val recoveryCount: Int = 0,
+    val connectMs: Long = 0,
+    val firstFrameMs: Long = 0,
+    val bitrateKbps: Int = 0,
+    val droppedFrames: Int = 0,
+    val decoderName: String = "",
 )
 
 /**
@@ -109,8 +115,14 @@ class H264StreamPlayer(
         var conn: HttpURLConnection? = null
         var anyFrameRendered = false
         try {
+            if (!StreamMath.isTransportAllowed(streamUrl)) {
+                onFallbackNeeded()
+                return -1L
+            }
+            val sessionStartNs = System.nanoTime()
             val format = configureLowLatencyFormat()
             codec = MediaCodec.createDecoderByType(MediaFormat.MIMETYPE_VIDEO_AVC)
+            val hwName = runCatching { codec.name }.getOrDefault("MediaCodec")
             codec.configure(format, surface, null, 0)
             codec.start()
 
@@ -124,12 +136,17 @@ class H264StreamPlayer(
                 onFallbackNeeded()
                 return -1L
             }
+            val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
             val nalBuf = ByteArrayOutputStream(64 * 1024)
             val readBuf = ByteArray(16 * 1024)
             var frameCount = 0
+            var bytesInWindow = 0L
+            var droppedFrames = 0
+            var firstFrameMs = 0L
             var fpsWindowStart = System.currentTimeMillis()
+            var lastLogMs = fpsWindowStart
             var lastFps = 0
             var lastDecodeMs = 0L
             var curW = width
@@ -144,6 +161,7 @@ class H264StreamPlayer(
                     if (nalType == 5 || nalType == 7 || nalType == 8) {
                         awaitingIdr = false
                     } else {
+                        droppedFrames++
                         return
                     }
                 }
@@ -157,42 +175,67 @@ class H264StreamPlayer(
                         ib?.clear()
                         ib?.put(nal)
                         dec.queueInputBuffer(inIdx, 0, nal.size, System.nanoTime() / 1000L, flags)
+                    } else {
+                        droppedFrames++
                     }
                     while (running.get()) {
                         val outIdx = dec.dequeueOutputBuffer(info, 2_000)
                         when {
                             outIdx >= 0 -> {
                                 dec.releaseOutputBuffer(outIdx, true)
+                                if (!anyFrameRendered) {
+                                    firstFrameMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+                                }
                                 anyFrameRendered = true
                                 recovery.onFrameDecoded()
                                 lastDecodeMs = ((System.nanoTime() - tSubmit) / 1_000_000L).coerceAtLeast(1L)
                                 frameCount++
                                 val now = System.currentTimeMillis()
                                 if (now - fpsWindowStart >= 1000L) {
+                                    val elapsedMs = (now - fpsWindowStart).coerceAtLeast(1L)
                                     lastFps = frameCount
+                                    val kbps = ((bytesInWindow * 8L) / elapsedMs).toInt()
                                     frameCount = 0
+                                    bytesInWindow = 0L
                                     fpsWindowStart = now
                                     onStats(
                                         StreamTelemetry(
-                                            "H.264 HW",
-                                            lastFps,
-                                            lastDecodeMs,
-                                            curW,
-                                            curH,
-                                            true,
-                                            recovery.totalRecoveries,
+                                            codec = "H.264 HW",
+                                            fps = lastFps,
+                                            decodeMs = lastDecodeMs,
+                                            width = curW,
+                                            height = curH,
+                                            connected = true,
+                                            recoveryCount = recovery.totalRecoveries,
+                                            connectMs = connectMs,
+                                            firstFrameMs = firstFrameMs,
+                                            bitrateKbps = kbps,
+                                            droppedFrames = droppedFrames,
+                                            decoderName = hwName,
                                         )
                                     )
+                                    if (now - lastLogMs >= 2000L) {
+                                        lastLogMs = now
+                                        Log.i(
+                                            "AetherLinkStream",
+                                            "LIVE decoder=$hwName res=${curW}x${curH} fps=$lastFps kbps=$kbps connect_ms=$connectMs first_frame_ms=$firstFrameMs decode_ms=$lastDecodeMs drops=$droppedFrames recoveries=${recovery.totalRecoveries}",
+                                        )
+                                    }
                                 } else if (frameCount == 1 && lastFps == 0) {
                                     onStats(
                                         StreamTelemetry(
-                                            "H.264 HW",
-                                            0,
-                                            lastDecodeMs,
-                                            curW,
-                                            curH,
-                                            true,
-                                            recovery.totalRecoveries,
+                                            codec = "H.264 HW",
+                                            fps = 0,
+                                            decodeMs = lastDecodeMs,
+                                            width = curW,
+                                            height = curH,
+                                            connected = true,
+                                            recoveryCount = recovery.totalRecoveries,
+                                            connectMs = connectMs,
+                                            firstFrameMs = firstFrameMs,
+                                            bitrateKbps = 0,
+                                            droppedFrames = droppedFrames,
+                                            decoderName = hwName,
                                         )
                                     )
                                 }
@@ -222,6 +265,7 @@ class H264StreamPlayer(
             while (running.get()) {
                 val n = input.read(readBuf)
                 if (n <= 0) break
+                bytesInWindow += n.toLong()
                 for (i in 0 until n) {
                     val b = readBuf[i].toInt() and 0xFF
                     if (b == 0) {
