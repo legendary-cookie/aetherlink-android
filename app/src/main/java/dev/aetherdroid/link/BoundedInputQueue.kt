@@ -20,25 +20,33 @@ enum class InputPriority {
 
 private data class QueuedInputTask(
     val priority: InputPriority,
+    val releaseKey: String? = null,
     val task: suspend () -> Unit,
 )
 
 /**
  * Strictly bounded single-consumer sequential FIFO input queue replacing `Channel.UNLIMITED`.
  *
- * Backpressure contract:
- * - Normal queue capacity is strictly bounded (`maxCapacity`, default 64).
+ * Backpressure contract (P0-02 / R2-P1-03):
+ * - Normal queue capacity is strictly bounded (`maxCapacity`, default 64); absolute queue capacity
+ *   is strictly bounded to `maxCapacity + essentialReserve` (default 96) with a separate O(1) slot
+ *   for `closeWithRelease`.
  * - Under backpressure, `CONTINUOUS` events evict only older `CONTINUOUS` items.
- * - `ESSENTIAL` presses evict older `CONTINUOUS` items first, then oldest `ESSENTIAL` press if
- *   `maxCapacity + essentialReserve` is reached — NEVER evicting any `ESSENTIAL_RELEASE`.
- * - `ESSENTIAL_RELEASE` (touch-up, key-up, button-up, stick zero, final `releaseInputs`) is
- *   NEVER dropped: it evicts `CONTINUOUS` first, then oldest `ESSENTIAL` press, and carries a
- *   guaranteed non-dropping release guarantee so keys/touches can NEVER stick held.
+ * - `ESSENTIAL` presses evict older `CONTINUOUS` items first, then oldest `ESSENTIAL` press —
+ *   NEVER evicting any `ESSENTIAL_RELEASE`.
+ * - Under release-only saturation (`queue.size >= totalCapacity`):
+ *   1. If `releaseKey != null` matches an existing queued `ESSENTIAL_RELEASE`, that identical
+ *      release identity is coalesced in place (zero lost release identities).
+ *   2. Else if `fallbackReleaseAll != null`, accumulated releases collapse into a single guaranteed
+ *      `fallbackReleaseAll` task so NO held key/button/pointer can stick while staying strictly O(1).
+ *   3. Else (distinct releases with no `fallbackReleaseAll`), the excess release is honestly
+ *      rejected and counted in `droppedReleases` instead of silently discarding an older identity.
  */
 class BoundedInputQueue(
     dispatcher: CoroutineDispatcher,
     private val maxCapacity: Int = 64,
     private val essentialReserve: Int = 32,
+    private val fallbackReleaseAll: (suspend () -> Unit)? = null,
     private val onCloseDispatcher: () -> Unit = {},
 ) {
     private val totalCapacity: Int = (maxCapacity.coerceAtLeast(1) + essentialReserve.coerceAtLeast(1))
@@ -51,13 +59,14 @@ class BoundedInputQueue(
     private val droppedContinuousCount = AtomicInteger(0)
     private val droppedEssentialPressCount = AtomicInteger(0)
     private val coalescedReleaseCount = AtomicInteger(0)
+    private val droppedReleaseCount = AtomicInteger(0)
     private val failedTaskCount = AtomicInteger(0)
     private val maxObservedSizeCount = AtomicInteger(0)
 
     val droppedContinuous: Int get() = droppedContinuousCount.get()
     val droppedEssential: Int get() = droppedEssentialPressCount.get()
     val coalescedReleases: Int get() = coalescedReleaseCount.get()
-    val droppedReleases: Int get() = 0
+    val droppedReleases: Int get() = droppedReleaseCount.get()
     val failedTasks: Int get() = failedTaskCount.get()
     val maxObservedSize: Int get() = maxObservedSizeCount.get()
 
@@ -91,7 +100,7 @@ class BoundedInputQueue(
                     val finalRel = pendingFinalRelease
                     if (finalRel != null) {
                         pendingFinalRelease = null
-                        return QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, finalRel)
+                        return QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, "final_release", finalRel)
                     }
                     return null
                 }
@@ -112,7 +121,11 @@ class BoundedInputQueue(
         }
     }
 
-    fun enqueue(priority: InputPriority, task: suspend () -> Unit): Boolean {
+    fun enqueue(
+        priority: InputPriority,
+        releaseKey: String? = null,
+        task: suspend () -> Unit,
+    ): Boolean {
         synchronized(lock) {
             if (closed) return false
             when (priority) {
@@ -124,7 +137,7 @@ class BoundedInputQueue(
                         }
                         droppedContinuousCount.incrementAndGet()
                     }
-                    queue.addLast(QueuedInputTask(InputPriority.CONTINUOUS, task))
+                    queue.addLast(QueuedInputTask(InputPriority.CONTINUOUS, null, task))
                 }
                 InputPriority.ESSENTIAL -> {
                     if (queue.size >= maxCapacity) {
@@ -140,25 +153,40 @@ class BoundedInputQueue(
                             }
                         }
                     }
-                    queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, task))
+                    queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, null, task))
                 }
                 InputPriority.ESSENTIAL_RELEASE -> {
-                    // P0-02: Enforce strict absolute queue bound `totalCapacity` even under
-                    // release-only saturation: evict CONTINUOUS -> oldest ESSENTIAL -> coalesce
-                    // oldest superseded ESSENTIAL_RELEASE so latest release is ALWAYS accepted
-                    // without unbounded memory growth.
+                    // R2-P1-03: Preserve distinct release identities under strict absolute cap:
+                    // (1) evict CONTINUOUS, (2) evict ESSENTIAL press, (3) coalesce matching releaseKey,
+                    // (4) collapse into guaranteed fallbackReleaseAll, else (5) honestly reject & count.
                     if (queue.size >= maxCapacity) {
                         if (evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
                             droppedContinuousCount.incrementAndGet()
                         } else if (queue.size >= totalCapacity) {
                             if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)) {
                                 droppedEssentialPressCount.incrementAndGet()
-                            } else if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL_RELEASE)) {
+                            } else if (releaseKey != null && evictMatchingReleaseKeyLocked(releaseKey)) {
                                 coalescedReleaseCount.incrementAndGet()
+                            } else if (fallbackReleaseAll != null) {
+                                val removed = removeAllReleasesLocked()
+                                coalescedReleaseCount.addAndGet(removed + 1)
+                                queue.addLast(
+                                    QueuedInputTask(
+                                        InputPriority.ESSENTIAL_RELEASE,
+                                        "__release_all__",
+                                        fallbackReleaseAll,
+                                    ),
+                                )
+                                recordQueueHighWaterLocked()
+                                signal.complete(Unit)
+                                return true
+                            } else {
+                                droppedReleaseCount.incrementAndGet()
+                                return false
                             }
                         }
                     }
-                    queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, task))
+                    queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, releaseKey, task))
                 }
             }
             recordQueueHighWaterLocked()
@@ -205,5 +233,29 @@ class BoundedInputQueue(
             }
         }
         return false
+    }
+
+    private fun evictMatchingReleaseKeyLocked(key: String): Boolean {
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            val item = it.next()
+            if (item.priority == InputPriority.ESSENTIAL_RELEASE && item.releaseKey == key) {
+                it.remove()
+                return true
+            }
+        }
+        return false
+    }
+
+    private fun removeAllReleasesLocked(): Int {
+        var removed = 0
+        val it = queue.iterator()
+        while (it.hasNext()) {
+            if (it.next().priority == InputPriority.ESSENTIAL_RELEASE) {
+                it.remove()
+                removed++
+            }
+        }
+        return removed
     }
 }

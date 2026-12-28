@@ -54,6 +54,15 @@ class AudioStreamPlayer(
     private var activeTrack: AudioTrack? = null
     private var netThread: Thread? = null
     private var playoutThread: Thread? = null
+    private var lastStoppedNetThread: Thread? = null
+    private var lastStoppedPlayoutThread: Thread? = null
+
+    internal fun areWorkersStopped(): Boolean = synchronized(resourceLock) {
+        netThread?.isAlive != true &&
+            playoutThread?.isAlive != true &&
+            lastStoppedNetThread?.isAlive != true &&
+            lastStoppedPlayoutThread?.isAlive != true
+    }
 
     fun setMuted(isMuted: Boolean) {
         muted.set(isMuted)
@@ -95,6 +104,8 @@ class AudioStreamPlayer(
             activeTrack = null
             nt = netThread
             pt = playoutThread
+            lastStoppedNetThread = nt
+            lastStoppedPlayoutThread = pt
             netThread = null
             playoutThread = null
         }

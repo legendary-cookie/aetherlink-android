@@ -1443,6 +1443,7 @@ private fun ImmersiveAndroidStreamScreen(
             dispatcher = dispatcher,
             maxCapacity = 64,
             essentialReserve = 32,
+            fallbackReleaseAll = { client.releaseInputs(inst.id) },
             onCloseDispatcher = { dispatcher.close() },
         )
     }
@@ -1454,12 +1455,14 @@ private fun ImmersiveAndroidStreamScreen(
         block: suspend () -> Unit,
     ) {
         if (inputMode == InputMode.ViewOnly || editLayout) return
-        inputQueue.enqueue(priority, block)
+        inputQueue.enqueue(priority = priority, task = block)
     }
 
     LaunchedEffect(inputMode) {
         if (inputMode == InputMode.ViewOnly) {
-            inputQueue.enqueue(InputPriority.ESSENTIAL_RELEASE) { client.releaseInputs(inst.id) }
+            inputQueue.enqueue(InputPriority.ESSENTIAL_RELEASE, releaseKey = "view_only_release") {
+                client.releaseInputs(inst.id)
+            }
         }
     }
 

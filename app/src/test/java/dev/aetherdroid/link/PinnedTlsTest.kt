@@ -36,10 +36,12 @@ class PinnedTlsTest {
     fun enforcesStrictUriTransportNoRedirectsPinRequiresHttpsAndUniqueNonces() {
         val validPin = PinnedTls.sha256Hex("valid-cert".toByteArray())
 
-        // P1-03: Reject userinfo authority spoofing, leading-zero IPv4, and LAN cleartext HTTP
+        // P1-03 / R2-P2-03: Reject userinfo spoofing, octal/numeric IPv4, out-of-range ports, and LAN cleartext HTTP
         assertFalse(StreamMath.isTransportAllowed("http://127.0.0.1@evil.example/api"))
         assertFalse(StreamMath.isTransportAllowed("http://100.64.0.1@evil.example/api"))
         assertFalse(StreamMath.isTransportAllowed("http://0144.64.0.1:47290/api"))
+        assertFalse(StreamMath.isTransportAllowed("https://0144.64.0.1:47291/api"))
+        assertFalse(StreamMath.isTransportAllowed("https://192.168.1.10:70000/api"))
         assertFalse(StreamMath.isTransportAllowed("http://192.168.1.10:47290/api"))
         assertTrue(StreamMath.isTransportAllowed("http://127.0.0.1:47290/api"))
         assertTrue(StreamMath.isTransportAllowed("http://100.100.10.2:47290/api"))

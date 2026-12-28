@@ -93,23 +93,24 @@ class BoundedInputQueueTest {
         val maxCap = 8
         val reserve = 8
         val totalBound = maxCap + reserve
+        val delivered = Collections.synchronizedList(mutableListOf<String>())
         val queue = BoundedInputQueue(
             dispatcher = exec.asCoroutineDispatcher(),
             maxCapacity = maxCap,
             essentialReserve = reserve,
+            fallbackReleaseAll = { delivered.add("FALLBACK-RELEASE-ALL") },
             onCloseDispatcher = { exec.shutdown() },
         )
 
-        val delivered = Collections.synchronizedList(mutableListOf<String>())
         val gate = CountDownLatch(1)
 
         queue.enqueue(InputPriority.ESSENTIAL) {
             delivered.add("BLOCKER")
             gate.await(5, TimeUnit.SECONDS)
         }
-        // Saturate exclusively with 200 release tasks while consumer is blocked (P0-02 regression)
+        // Saturate with 200 DISTINCT release identities while consumer is blocked (R2-P1-03 regression)
         for (i in 1..200) {
-            assertTrue(queue.enqueue(InputPriority.ESSENTIAL_RELEASE) { delivered.add("REL-$i") })
+            assertTrue(queue.enqueue(InputPriority.ESSENTIAL_RELEASE, releaseKey = "key-$i") { delivered.add("REL-$i") })
         }
         // Reserve dedicated final release slot without growing queue past totalBound
         queue.closeWithRelease { delivered.add("FINAL-RELEASE-ALL") }
@@ -120,9 +121,41 @@ class BoundedInputQueueTest {
             "queue must NEVER exceed maxCapacity + essentialReserve ($totalBound), observed ${queue.maxObservedSize}",
             queue.maxObservedSize <= totalBound,
         )
-        assertTrue("excess release-only burst must coalesce to stay bounded", queue.coalescedReleases > 150)
+        assertTrue("distinct release saturation must collapse into guaranteed fallbackReleaseAll", delivered.contains("FALLBACK-RELEASE-ALL"))
+        assertTrue("coalescedReleases must reflect collapsed releases", queue.coalescedReleases > 150)
+        assertEquals("zero silent drops when fallbackReleaseAll guarantees release", 0, queue.droppedReleases)
         assertEquals("FINAL-RELEASE-ALL", delivered.last())
-        assertTrue("latest queued release before close must survive", delivered.contains("REL-200"))
+    }
+
+    @Test
+    fun distinctReleasesWithoutFallbackAreHonestlyCountedNotSilentlyEvicted() = runBlocking {
+        val exec = Executors.newSingleThreadExecutor()
+        val queue = BoundedInputQueue(
+            dispatcher = exec.asCoroutineDispatcher(),
+            maxCapacity = 4,
+            essentialReserve = 4,
+            onCloseDispatcher = { exec.shutdown() },
+        )
+        val delivered = Collections.synchronizedList(mutableListOf<String>())
+        val gate = CountDownLatch(1)
+        queue.enqueue(InputPriority.ESSENTIAL) {
+            delivered.add("BLOCKER")
+            gate.await(5, TimeUnit.SECONDS)
+        }
+        // 8 distinct releases fill totalBound=8; 9th distinct release with no fallback returns false & increments droppedReleases
+        for (i in 1..12) {
+            queue.enqueue(InputPriority.ESSENTIAL_RELEASE, releaseKey = "btn-$i") { delivered.add("REL-$i") }
+        }
+        // Same-key release DOES coalesce cleanly in place
+        assertTrue(queue.enqueue(InputPriority.ESSENTIAL_RELEASE, releaseKey = "btn-1") { delivered.add("REL-1-UPDATED") })
+        queue.close()
+        gate.countDown()
+        queue.workerJob.join()
+
+        assertTrue("queue must stay <= 8", queue.maxObservedSize <= 8)
+        assertEquals("4 excess distinct releases without fallback must be honestly counted", 4, queue.droppedReleases)
+        assertEquals("1 matching-key release must coalesce cleanly", 1, queue.coalescedReleases)
+        assertTrue(delivered.contains("REL-1-UPDATED"))
     }
 
     @Test

@@ -130,15 +130,21 @@ class AudioJitterBufferTest {
     @Test
     fun audioStreamPlayerStopTerminatesBlockedNetworkReadPromptly() {
         val server = ServerSocket(0)
-        val accepted = CountDownLatch(1)
+        val headersFlushed = CountDownLatch(1)
         val serverThread = Thread {
             runCatching {
                 val sock = server.accept()
-                accepted.countDown()
-                // Hold connection open after HTTP headers without sending audio payload (simulates stalled stream)
+                // Read client HTTP request completely before flushing 200 OK headers so client
+                // enters a real blocked payload read on the audio body (R2-P2-05).
+                val br = sock.getInputStream().bufferedReader()
+                while (true) {
+                    val line = br.readLine() ?: break
+                    if (line.isEmpty()) break
+                }
                 val out = sock.getOutputStream()
                 out.write("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.aetherdroid.audio-pcm\r\nX-Aether-Audio-Source: test\r\n\r\n".toByteArray())
                 out.flush()
+                headersFlushed.countDown()
                 Thread.sleep(10_000L)
                 sock.close()
             }
@@ -150,11 +156,13 @@ class AudioJitterBufferTest {
         )
         try {
             player.start()
-            assertTrue("expected player to connect to test socket", accepted.await(3, TimeUnit.SECONDS))
+            assertTrue("expected player to receive HTTP headers and block on body read", headersFlushed.await(3, TimeUnit.SECONDS))
+            Thread.sleep(50L) // Ensure worker has entered readFully() on the stalled body
             val t0 = System.nanoTime()
             player.stop(awaitTimeoutMs = 1500L)
             val elapsedMs = (System.nanoTime() - t0) / 1_000_000L
-            assertTrue("stop() must terminate stalled read well under 6s socket timeout (took ${elapsedMs}ms)", elapsedMs < 2000L)
+            assertTrue("both audio worker threads must have terminated after stop()", player.areWorkersStopped())
+            assertTrue("stop() must terminate stalled read promptly (took ${elapsedMs}ms)", elapsedMs < 1200L)
         } finally {
             runCatching { server.close() }
             serverThread.interrupt()

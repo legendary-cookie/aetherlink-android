@@ -155,15 +155,31 @@ object StreamMath {
         val scheme = uri.scheme?.lowercase() ?: return false
         if (scheme != "http" && scheme != "https") return false
         if (uri.rawUserInfo != null) return false
+        val port = uri.port
+        if (port != -1 && port !in 1..65535) return false
         val rawHost = uri.host?.lowercase() ?: return false
         if (rawHost.isBlank()) return false
-        if (scheme == "https") return true
 
         val host = rawHost.removePrefix("[").removeSuffix("]")
+        // R2-P2-03: Reject ambiguous numeric/octal IPv4 literals (e.g. 0144.64.0.1 or decimal integer hosts)
+        // uniformly for BOTH http and https before allowing the destination.
+        val looksAllNumeric = host.all { it in '0'..'9' || it == '.' }
+        if (looksAllNumeric) {
+            val parts = host.split('.')
+            val validCanonicalIpv4 = parts.size == 4 && parts.all { p ->
+                p.isNotEmpty() &&
+                    p.all { it in '0'..'9' } &&
+                    (p.length == 1 || !p.startsWith('0')) &&
+                    (p.toIntOrNull()?.let { it in 0..255 } == true)
+            }
+            if (!validCanonicalIpv4) return false
+        }
+        if (scheme == "https") return true
+
         if (host == "127.0.0.1" || host == "localhost" || host == "::1") return true
         // Strict canonical decimal IPv4 check for Tailscale WireGuard CGNAT: 100.64.0.0/10
         val parts = host.split('.')
-        if (parts.size == 4 && parts.all { p -> p.isNotEmpty() && p.all { it in '0'..'9' } && (p.length == 1 || !p.startsWith('0')) }) {
+        if (parts.size == 4) {
             val a = parts[0].toIntOrNull()
             val b = parts[1].toIntOrNull()
             val c = parts[2].toIntOrNull()
