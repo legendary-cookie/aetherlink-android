@@ -58,7 +58,7 @@ class AetherLinkVisualTest {
         RemoteInstance("inst-1", "AetherOS-Gaming", "running", "performance", 4, 4096, 1280.0, 1280, 720),
         RemoteInstance("inst-2", "AFK-Farm-1", "running", "afk", 2, 2048, 620.0, 960, 540),
         RemoteInstance("inst-3", "Android15-Dev", "stopped", "balanced", 4, 4096, 0.0, 1280, 720),
-        RemoteInstance("inst-4", "SDK-Play-15", "stopped", "performance", 4, 4096, 0.0, 1280, 720),
+        RemoteInstance("inst-4", "AetherOS-Work", "stopped", "balanced", 4, 4096, 0.0, 1280, 720),
     )
 
     private fun sampleThumbBitmap(): Bitmap {
@@ -252,5 +252,68 @@ class AetherLinkVisualTest {
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Save layout").assertExists()
         saveIfRequested("v10_aetherlink_gaming_landscape.png")
+    }
+
+    @Test
+    @Config(sdk = [34], qualifiers = "w915dp-h412dp-land-xhdpi")
+    fun captureRemoteDesktopLandscape() {
+        composeRule.setContent {
+            CompositionLocalProvider(LocalAetherPalette provides DarkPalette) {
+                MaterialTheme(colorScheme = darkColorScheme(background = Color.Black, surface = DarkPalette.surface, primary = DarkPalette.accent)) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color(0xFF0E141E)),
+                    ) {
+                        // Top compact session telemetry pill
+                        Surface(
+                            color = Color(0xCC12151B),
+                            shape = RoundedCornerShape(16.dp),
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.14f)),
+                            modifier = Modifier
+                                .align(Alignment.TopCenter)
+                                .padding(top = 12.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Text("Windows Desktop · Display 1 (1920×1080) · 11ms · Fit", color = DarkPalette.text, fontSize = 11.sp, fontWeight = FontWeight.Medium)
+                            }
+                        }
+                        // Bottom Windows desktop quick-action dock
+                        Surface(
+                            color = Color(0xEB12151B),
+                            shape = RoundedCornerShape(14.dp),
+                            border = BorderStroke(0.5.dp, Color.White.copy(alpha = 0.16f)),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .padding(bottom = 18.dp, start = 16.dp, end = 16.dp),
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                TextButton(onClick = {}) { Text("Trackpad", color = DarkPalette.accent, fontSize = 11.5.sp, fontWeight = FontWeight.SemiBold) }
+                                TextButton(onClick = {}) { Text("Right-Click", color = DarkPalette.text, fontSize = 11.5.sp) }
+                                TextButton(onClick = {}) { Text("Keyboard", color = DarkPalette.text, fontSize = 11.5.sp) }
+                                TextButton(onClick = {}) { Text("Win", color = DarkPalette.text, fontSize = 11.5.sp) }
+                                TextButton(onClick = {}) { Text("Clipboard", color = DarkPalette.text, fontSize = 11.5.sp) }
+                                Button(
+                                    onClick = {},
+                                    shape = RoundedCornerShape(8.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = DarkPalette.danger, contentColor = Color.White),
+                                ) { Text("Disconnect", fontSize = 11.5.sp) }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Trackpad").assertExists()
+        saveIfRequested("v10_aetherlink_remote_desktop.png")
     }
 }
