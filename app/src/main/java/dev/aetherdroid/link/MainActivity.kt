@@ -83,7 +83,7 @@ data class AetherPalette(
     val muted: Color,
 )
 
-private val DarkPalette = AetherPalette(
+internal val DarkPalette = AetherPalette(
     isLight = false,
     bg = Color(0xFF12151B),
     surface = Color(0xFF191D25),
@@ -98,7 +98,7 @@ private val DarkPalette = AetherPalette(
     muted = Color(0xFF8792A4),
 )
 
-private val LightPalette = AetherPalette(
+internal val LightPalette = AetherPalette(
     isLight = true,
     bg = Color(0xFFF4F6F9),
     surface = Color(0xFFFFFFFF),
@@ -113,7 +113,7 @@ private val LightPalette = AetherPalette(
     muted = Color(0xFF5D697E),
 )
 
-private val LocalAetherPalette = staticCompositionLocalOf { DarkPalette }
+internal val LocalAetherPalette = staticCompositionLocalOf { DarkPalette }
 
 enum class InputMode(val label: String) {
     DirectTouch("Touch"),
@@ -514,7 +514,7 @@ private fun AetherLinkRoot(
 }
 
 @Composable
-private fun AetherBottomNav(selected: Int, onSelect: (Int) -> Unit) {
+internal fun AetherBottomNav(selected: Int, onSelect: (Int) -> Unit) {
     val p = LocalAetherPalette.current
     val items = listOf(
         Triple(0, "Home", Icons.Rounded.Home),
@@ -568,7 +568,7 @@ private fun AetherBottomNav(selected: Int, onSelect: (Int) -> Unit) {
  * 1. Compact OSLink-Class Home Tab (zero oversized hero card, immediate multi-device access, zero duplication)
  */
 @Composable
-private fun CompactHomeTab(
+internal fun CompactHomeTab(
     hostName: String,
     hostOnline: Boolean,
     networkRttMs: Long,
@@ -730,8 +730,8 @@ private fun CompactHomeTab(
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
                             Text(runningFirst.name, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            Text("${runningFirst.width}×${runningFirst.height} · Ready to stream", color = p.muted, fontSize = 12.sp)
-                            Text("Tap to resume session", color = p.online, fontSize = 11.5.sp)
+                            Text("${runningFirst.width}×${runningFirst.height} · Ready", color = p.muted, fontSize = 12.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("Tap to resume", color = p.online, fontSize = 11.5.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
                         }
                         Surface(
                             color = p.accent,
@@ -844,7 +844,7 @@ private fun CompactDeviceListRow(
  * 2. OSLink-Class Multi-Instance AFK Monitoring Tab (2-col / 3-col / List, Search, Filter, Refresh Interval, Batch)
  */
 @Composable
-private fun AfkDevicesGridTab(
+internal fun AfkDevicesGridTab(
     hostName: String,
     initGridCols: Int,
     instances: List<RemoteInstance>,
@@ -1204,7 +1204,7 @@ private fun SessionsTab(
  * 4. Settings & Host Pairing Tab (Includes Dark/Light theme switch)
  */
 @Composable
-private fun SettingsTab(
+internal fun SettingsTab(
     hostName: String,
     hostUrl: String,
     pairingCode: String,
@@ -1943,7 +1943,7 @@ private fun ImmersiveAndroidStreamScreen(
  * True Movable Analog Stick: inner thumb knob slides smoothly inside the ring and springs back on release!
  */
 @Composable
-private fun MovableAnalogStick(
+internal fun MovableAnalogStick(
     label: String,
     modifier: Modifier,
     sizeDp: Dp,
@@ -2033,7 +2033,7 @@ private fun MovableAnalogStick(
 }
 
 @Composable
-private fun ShoulderPill(label: String, alpha: Float, onClick: () -> Unit) {
+internal fun ShoulderPill(label: String, alpha: Float, onClick: () -> Unit) {
     Box(
         modifier = Modifier
             .clip(RoundedCornerShape(14.dp))
@@ -2055,7 +2055,7 @@ private fun ShoulderPill(label: String, alpha: Float, onClick: () -> Unit) {
 }
 
 @Composable
-private fun BoxScope.OverlayButton(
+internal fun BoxScope.OverlayButton(
     label: String,
     align: Alignment,
     size: Dp,
