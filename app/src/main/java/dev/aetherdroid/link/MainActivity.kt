@@ -67,6 +67,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.util.concurrent.Executors
@@ -1365,13 +1366,28 @@ private fun ImmersiveAndroidStreamScreen(
     var forcePortrait by remember { mutableStateOf(!isLandscapeGame) }
     var profileToast by remember { mutableStateOf("") }
 
-    // Dedicated single-threaded FIFO input dispatcher so touch, gamepad, and release-on-dispose
-    // execute in strict chronological order and release NEVER gets cancelled during composition disposal.
+    // Dedicated single-consumer FIFO channel so every suspending HTTP input call (touch, gamepad,
+    // external controller, and release-on-dispose) awaits completion strictly sequentially even
+    // across Dispatchers.IO hops, and release-on-dispose always drains LAST without cancellation.
     val inputDispatcher = remember(inst.id) {
         Executors.newSingleThreadExecutor { r -> Thread(r, "AetherLink-InputFIFO").apply { isDaemon = true } }
             .asCoroutineDispatcher()
     }
     val inputScope = remember(inst.id) { CoroutineScope(SupervisorJob() + inputDispatcher) }
+    val inputQueue = remember(inst.id) {
+        val ch = Channel<suspend () -> Unit>(Channel.UNLIMITED)
+        inputScope.launch {
+            try {
+                for (task in ch) {
+                    runCatching { task() }
+                }
+            } finally {
+                inputScope.cancel()
+                inputDispatcher.close()
+            }
+        }
+        ch
+    }
 
     // Live simultaneous gamepad state dispatched via /api/v1/instances/{id}/gamepad (slots 6..=9)
     var gpSeq by remember { mutableIntStateOf(0) }
@@ -1393,8 +1409,8 @@ private fun ImmersiveAndroidStreamScreen(
         val ry = gpRy
         val lt = gpLt
         val rt = gpRt
-        inputScope.launch {
-            runCatching { client.sendGamepad(inst.id, seq, btns, lx, ly, rx, ry, lt, rt) }
+        inputQueue.trySend {
+            client.sendGamepad(inst.id, seq, btns, lx, ly, rx, ry, lt, rt)
         }
     }
 
@@ -1462,18 +1478,16 @@ private fun ImmersiveAndroidStreamScreen(
         }
     }
 
-    // Release active touches/gamepad slots cleanly on exit via the non-cancelled FIFO input scope
+    // Enqueue final release-inputs and close the FIFO channel on dispose so every already-queued
+    // touch/gamepad request finishes in order, releaseInputs runs LAST, and the worker tears down cleanly.
     DisposableEffect(inst.id) {
         onDispose {
-            inputScope.launch {
-                runCatching { client.releaseInputs(inst.id) }
-                inputScope.cancel()
-                inputDispatcher.close()
-            }
+            inputQueue.trySend { client.releaseInputs(inst.id) }
+            inputQueue.close()
         }
     }
 
-    // Wire external Bluetooth / USB controller events
+    // Wire external Bluetooth / USB controller events through the same FIFO input queue
     DisposableEffect(inst.id) {
         activity.externalKeyHandler = { kc ->
             val mapped = when (kc) {
@@ -1486,7 +1500,7 @@ private fun ImmersiveAndroidStreamScreen(
                 else -> null
             }
             if (mapped != null) {
-                scope.launch { runCatching { client.sendTap(inst.id, mapped.first, mapped.second) } }
+                inputQueue.trySend { client.sendTap(inst.id, mapped.first, mapped.second) }
             }
         }
         activity.externalAxisHandler = { ax, ay ->
@@ -1494,7 +1508,7 @@ private fun ImmersiveAndroidStreamScreen(
             val cy = (inst.height * 0.74).toInt()
             val tx = (cx + (ax * 140f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
             val ty = (cy + (ay * 140f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-            scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+            inputQueue.trySend { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) }
         }
         onDispose {
             activity.externalKeyHandler = null
@@ -1590,7 +1604,7 @@ private fun ImmersiveAndroidStreamScreen(
                             if (batch.isNotEmpty()) {
                                 if (!hasTransition) lastMoveMs = now
                                 val sendList = batch.toList()
-                                inputScope.launch { runCatching { client.sendMultiTouch(inst.id, sendList) } }
+                                inputQueue.trySend { client.sendMultiTouch(inst.id, sendList) }
                             }
                         }
                     }
