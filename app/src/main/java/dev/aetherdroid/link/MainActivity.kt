@@ -63,8 +63,13 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 // Unified AetherDroid / AetherLink Theme Palette (Dark & Light — WCAG AA/AAA verified)
@@ -1360,6 +1365,14 @@ private fun ImmersiveAndroidStreamScreen(
     var forcePortrait by remember { mutableStateOf(!isLandscapeGame) }
     var profileToast by remember { mutableStateOf("") }
 
+    // Dedicated single-threaded FIFO input dispatcher so touch, gamepad, and release-on-dispose
+    // execute in strict chronological order and release NEVER gets cancelled during composition disposal.
+    val inputDispatcher = remember(inst.id) {
+        Executors.newSingleThreadExecutor { r -> Thread(r, "AetherLink-InputFIFO").apply { isDaemon = true } }
+            .asCoroutineDispatcher()
+    }
+    val inputScope = remember(inst.id) { CoroutineScope(SupervisorJob() + inputDispatcher) }
+
     // Live simultaneous gamepad state dispatched via /api/v1/instances/{id}/gamepad (slots 6..=9)
     var gpSeq by remember { mutableIntStateOf(0) }
     var gpButtons by remember { mutableIntStateOf(0) }
@@ -1380,7 +1393,7 @@ private fun ImmersiveAndroidStreamScreen(
         val ry = gpRy
         val lt = gpLt
         val rt = gpRt
-        scope.launch {
+        inputScope.launch {
             runCatching { client.sendGamepad(inst.id, seq, btns, lx, ly, rx, ry, lt, rt) }
         }
     }
@@ -1449,10 +1462,14 @@ private fun ImmersiveAndroidStreamScreen(
         }
     }
 
-    // Release active touches/gamepad slots cleanly on exit
+    // Release active touches/gamepad slots cleanly on exit via the non-cancelled FIFO input scope
     DisposableEffect(inst.id) {
         onDispose {
-            scope.launch { runCatching { client.releaseInputs(inst.id) } }
+            inputScope.launch {
+                runCatching { client.releaseInputs(inst.id) }
+                inputScope.cancel()
+                inputDispatcher.close()
+            }
         }
     }
 
@@ -1573,7 +1590,7 @@ private fun ImmersiveAndroidStreamScreen(
                             if (batch.isNotEmpty()) {
                                 if (!hasTransition) lastMoveMs = now
                                 val sendList = batch.toList()
-                                scope.launch { runCatching { client.sendMultiTouch(inst.id, sendList) } }
+                                inputScope.launch { runCatching { client.sendMultiTouch(inst.id, sendList) } }
                             }
                         }
                     }
