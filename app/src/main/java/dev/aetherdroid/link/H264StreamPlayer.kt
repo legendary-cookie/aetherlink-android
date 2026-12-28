@@ -8,7 +8,6 @@ import android.view.Surface
 import java.io.BufferedInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
-import java.net.URL
 import java.util.concurrent.atomic.AtomicBoolean
 
 data class StreamTelemetry(
@@ -24,7 +23,19 @@ data class StreamTelemetry(
     val bitrateKbps: Int = 0,
     val droppedFrames: Int = 0,
     val decoderName: String = "",
-)
+    val streamClockUs: Long = 0L,
+    val streamElapsedUs: Long = 0L,
+    /** Continuously advancing presentation clock anchor (P1-06): host clock at first rendered frame. */
+    val videoClockAnchorUs: Long = 0L,
+    /** Local monotonic `System.nanoTime()` when `videoClockAnchorUs` was anchored on rendered output. */
+    val videoAnchorMonoNs: Long = 0L,
+) {
+    fun currentVideoClockUs(nowMonoNs: Long = System.nanoTime()): Long {
+        if (videoClockAnchorUs <= 0L || videoAnchorMonoNs <= 0L) return 0L
+        val deltaUs = ((nowMonoNs - videoAnchorMonoNs) / 1000L).coerceAtLeast(0L)
+        return videoClockAnchorUs + deltaUs
+    }
+}
 
 /**
  * Clean-room tiered decoder recovery state machine mirroring `aetherdroid_link::streaming::DecoderRecoveryMachine`:
@@ -70,6 +81,7 @@ class H264StreamPlayer(
     private val height: Int,
     private val onStats: (StreamTelemetry) -> Unit,
     private val onFallbackNeeded: () -> Unit,
+    private val pinnedCertSha256: String? = null,
 ) {
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
@@ -126,17 +138,21 @@ class H264StreamPlayer(
             codec.configure(format, surface, null, 0)
             codec.start()
 
-            conn = (URL(streamUrl).openConnection() as HttpURLConnection).apply {
+            // P1-02: Route through centralized authenticated helper so X-Aether-Nonce is always attached.
+            conn = PinnedTls.openAuthenticatedConnection(streamUrl, token, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 8000
                 requestMethod = "GET"
-                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
             }
             if (conn.responseCode !in 200..299) {
                 onFallbackNeeded()
                 return -1L
             }
             val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+            val streamClockUs = conn.getHeaderField("X-Aether-Stream-Clock-Us")?.toLongOrNull() ?: 0L
+            val streamConnectedNs = System.nanoTime()
+            var videoClockAnchorUs = 0L
+            var videoAnchorMonoNs = 0L
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
             val nalBuf = ByteArrayOutputStream(64 * 1024)
@@ -185,7 +201,12 @@ class H264StreamPlayer(
                             outIdx >= 0 -> {
                                 dec.releaseOutputBuffer(outIdx, true)
                                 if (!anyFrameRendered) {
-                                    firstFrameMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+                                    val renderNowNs = System.nanoTime()
+                                    firstFrameMs = ((renderNowNs - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+                                    if (streamClockUs > 0L) {
+                                        videoAnchorMonoNs = renderNowNs
+                                        videoClockAnchorUs = streamClockUs + ((renderNowNs - streamConnectedNs) / 1000L).coerceAtLeast(0L)
+                                    }
                                 }
                                 anyFrameRendered = true
                                 recovery.onFrameDecoded()
@@ -199,6 +220,7 @@ class H264StreamPlayer(
                                     frameCount = 0
                                     bytesInWindow = 0L
                                     fpsWindowStart = now
+                                    val elapsedUs = ((System.nanoTime() - streamConnectedNs) / 1000L).coerceAtLeast(0L)
                                     onStats(
                                         StreamTelemetry(
                                             codec = "H.264 HW",
@@ -213,6 +235,10 @@ class H264StreamPlayer(
                                             bitrateKbps = kbps,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = streamClockUs,
+                                            streamElapsedUs = elapsedUs,
+                                            videoClockAnchorUs = videoClockAnchorUs,
+                                            videoAnchorMonoNs = videoAnchorMonoNs,
                                         )
                                     )
                                     if (now - lastLogMs >= 2000L) {
@@ -223,6 +249,7 @@ class H264StreamPlayer(
                                         )
                                     }
                                 } else if (frameCount == 1 && lastFps == 0) {
+                                    val elapsedUs = ((System.nanoTime() - streamConnectedNs) / 1000L).coerceAtLeast(0L)
                                     onStats(
                                         StreamTelemetry(
                                             codec = "H.264 HW",
@@ -237,6 +264,10 @@ class H264StreamPlayer(
                                             bitrateKbps = 0,
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
+                                            streamClockUs = streamClockUs,
+                                            streamElapsedUs = elapsedUs,
+                                            videoClockAnchorUs = videoClockAnchorUs,
+                                            videoAnchorMonoNs = videoAnchorMonoNs,
                                         )
                                     )
                                 }
