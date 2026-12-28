@@ -32,6 +32,14 @@ data class PingStats(
     val hwEncoder: String,
 )
 
+data class TouchPointPayload(
+    val pointerId: Int,
+    val x: Int,
+    val y: Int,
+    val action: String,
+    val pressure: Int = 1024,
+)
+
 data class RemoteMonitor(
     val index: Int,
     val name: String,
@@ -150,6 +158,28 @@ class AetherLinkClient(
             put("action", "tap")
         }
         request("POST", "/api/v1/instances/$id/touch", body.toString())
+    }
+
+    suspend fun sendMultiTouch(id: String, touches: List<TouchPointPayload>) =
+        withContext(Dispatchers.IO) {
+            val arr = JSONArray()
+            for (t in touches) {
+                arr.put(
+                    JSONObject().apply {
+                        put("pointer_id", t.pointerId.coerceIn(0, 9))
+                        put("x", t.x)
+                        put("y", t.y)
+                        put("action", t.action)
+                        put("pressure", if (t.action == "up") 0 else t.pressure)
+                    }
+                )
+            }
+            val body = JSONObject().apply { put("touches", arr) }
+            request("POST", "/api/v1/instances/$id/touch", body.toString())
+        }
+
+    suspend fun releaseInputs(id: String) = withContext(Dispatchers.IO) {
+        request("POST", "/api/v1/instances/$id/release-inputs", "{}")
     }
 
     suspend fun sendSwipe(id: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) =
