@@ -103,9 +103,10 @@ class BoundedInputQueue(
                         if (evictOldestContinuousLocked()) {
                             droppedContinuousCount.incrementAndGet()
                         } else if (queue.size >= maxCapacity + essentialReserve) {
-                            // Emergency cap only hit if essential events themselves exceed maxCapacity + reserve
+                            // P2-01: Never drop the newest essential transition (typically a release);
+                            // evict the oldest superseded non-final essential item so releases survive.
+                            queue.removeFirst()
                             droppedEssentialCount.incrementAndGet()
-                            return false
                         }
                     }
                     queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, task))

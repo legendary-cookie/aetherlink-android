@@ -54,7 +54,12 @@ object PinnedTls {
             )
         }
         val conn = URL(urlString).openConnection() as HttpURLConnection
+        val pinProvided = !rawPin.isNullOrBlank()
         val pin = normalizePin(rawPin)
+        // P2-02: Never silently downgrade a malformed non-blank pin to default CA trust.
+        if (pinProvided && pin == null) {
+            throw SecurityException("Malformed TLS SHA-256 certificate fingerprint; expected 64 hex characters.")
+        }
         if (conn is HttpsURLConnection && pin != null) {
             val tm = object : X509TrustManager {
                 override fun checkClientTrusted(chain: Array<out X509Certificate>?, authType: String?) {}

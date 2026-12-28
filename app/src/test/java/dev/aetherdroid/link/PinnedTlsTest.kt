@@ -18,5 +18,13 @@ class PinnedTlsTest {
         assertTrue(PinnedTls.matchesPin(fakeCert, colonFormatted))
         assertFalse(PinnedTls.matchesPin("tampered-cert".toByteArray(), colonFormatted))
         assertNull(PinnedTls.normalizePin("not-a-valid-pin"))
+
+        var threw = false
+        try {
+            PinnedTls.openConnection("https://192.168.1.10:47291/api/v1/health", "bad-pin-typo")
+        } catch (_: SecurityException) {
+            threw = true
+        }
+        assertTrue("malformed non-blank TLS pin must fail closed", threw)
     }
 }
