@@ -174,6 +174,45 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/clipboard", body.toString())
     }
 
+    suspend fun sendGamepad(
+        id: String,
+        sequence: Int,
+        buttons: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int = 0,
+        ry: Int = 0,
+        lt: Int = 0,
+        rt: Int = 0,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sequence", sequence)
+            put("controller_id", 0)
+            put("buttons", buttons)
+            put("lx", lx)
+            put("ly", ly)
+            put("rx", rx)
+            put("ry", ry)
+            put("lt", lt)
+            put("rt", rt)
+            put("client_ts_ms", (System.currentTimeMillis() and 0xFFFF).toInt())
+        }
+        request("POST", "/api/v1/instances/$id/gamepad", body.toString())
+    }
+
+    suspend fun reportStreamQuality(
+        instanceId: String,
+        rttMs: Int,
+        packetLoss: Float,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("instance_id", instanceId)
+            put("rtt_ms", rttMs)
+            put("packet_loss", packetLoss.toDouble())
+        }
+        JSONObject(request("POST", "/api/v1/link/quality", body.toString()))
+    }
+
     suspend fun sendDesktopClick(monitor: Int, nx: Float, ny: Float) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply {
             put("monitor", monitor)
