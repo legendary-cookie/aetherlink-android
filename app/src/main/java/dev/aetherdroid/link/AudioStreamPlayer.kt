@@ -47,6 +47,8 @@ class AudioStreamPlayer(
     private val sourceLabel = AtomicReference("Connecting")
     private val jitterLock = Any()
     private val jitter = AudioJitterBuffer()
+    private val resourceLock = Any()
+    private var activeConn: HttpURLConnection? = null
     private var netThread: Thread? = null
     private var playoutThread: Thread? = null
 
@@ -70,6 +72,12 @@ class AudioStreamPlayer(
     fun stop() {
         running.set(false)
         connected.set(false)
+        val connToClose = synchronized(resourceLock) {
+            val c = activeConn
+            activeConn = null
+            c
+        }
+        runCatching { connToClose?.disconnect() }
         netThread?.interrupt()
         playoutThread?.interrupt()
         netThread = null
@@ -105,12 +113,12 @@ class AudioStreamPlayer(
         var conn: HttpURLConnection? = null
         var gotAnyFrame = false
         try {
-            conn = PinnedTls.openConnection(streamUrl, pinnedCertSha256).apply {
+            conn = PinnedTls.openAuthenticatedConnection(streamUrl, token, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 6000
                 requestMethod = "GET"
-                if (token.isNotBlank()) setRequestProperty("Authorization", "Bearer $token")
             }
+            synchronized(resourceLock) { activeConn = conn }
             if (conn.responseCode !in 200..299) {
                 sourceLabel.set("HTTP ${conn.responseCode}")
                 return false
@@ -138,6 +146,9 @@ class AudioStreamPlayer(
         } catch (_: Throwable) {
             return gotAnyFrame
         } finally {
+            synchronized(resourceLock) {
+                if (activeConn === conn) activeConn = null
+            }
             runCatching { conn?.disconnect() }
         }
     }

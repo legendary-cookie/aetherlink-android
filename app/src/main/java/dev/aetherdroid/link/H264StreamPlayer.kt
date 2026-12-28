@@ -151,14 +151,10 @@ class H264StreamPlayer(
             codec.configure(format, surface, null, 0)
             codec.start()
 
-            conn = PinnedTls.openConnection(streamUrl, pinnedCertSha256).apply {
+            conn = PinnedTls.openAuthenticatedConnection(streamUrl, token, pinnedCertSha256).apply {
                 connectTimeout = 5000
                 readTimeout = 8000
                 requestMethod = "GET"
-                if (token.isNotBlank()) {
-                    setRequestProperty("Authorization", "Bearer $token")
-                    setRequestProperty("X-Aether-Nonce", java.util.UUID.randomUUID().toString())
-                }
             }
             if (conn.responseCode !in 200..299) {
                 onFallbackNeeded()
