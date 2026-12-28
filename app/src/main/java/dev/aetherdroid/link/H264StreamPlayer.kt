@@ -259,7 +259,9 @@ class H264StreamPlayer(
                 }
             }
 
-            // Strict Annex-B start-code boundary scanner supporting BOTH 3-byte (00 00 01) and 4-byte (00 00 00 01) start codes!
+            // Strict Annex-B start-code boundary scanner supporting BOTH 3-byte (00 00 01) and 4-byte (00 00 00 01) start codes
+            // with bounded NAL buffer cap (4 MiB) to prevent OOM DoS on malformed streams (DEF-SEC-010 #4).
+            val maxNalBytes = 4 * 1024 * 1024
             var zeroCount = 0
             val startTime = System.currentTimeMillis()
             while (running.get()) {
@@ -287,6 +289,11 @@ class H264StreamPlayer(
                     } else {
                         zeroCount = 0
                         nalBuf.write(b)
+                    }
+                    if (nalBuf.size() > maxNalBytes) {
+                        nalBuf.reset()
+                        zeroCount = 0
+                        awaitingIdr = true
                     }
                 }
                 if (!anyFrameRendered && System.currentTimeMillis() - startTime > 3000L) {
