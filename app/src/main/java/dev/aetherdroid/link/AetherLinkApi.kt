@@ -32,6 +32,14 @@ data class PingStats(
     val hwEncoder: String,
 )
 
+data class TouchPointPayload(
+    val pointerId: Int,
+    val x: Int,
+    val y: Int,
+    val action: String,
+    val pressure: Int = 1024,
+)
+
 data class RemoteMonitor(
     val index: Int,
     val name: String,
@@ -43,14 +51,21 @@ data class RemoteMonitor(
 class AetherLinkClient(
     private val hostUrl: String,
     private val authToken: String,
+    private val pinnedCertSha256: String? = null,
 ) {
     fun instanceH264Url(id: String, bitrate: Int, size: String? = null): String {
         val base = "$hostUrl/api/v1/instances/$id/stream.h264?bitrate=$bitrate"
         return if (size != null) "$base&size=$size" else base
     }
 
+    fun instanceAudioUrl(id: String): String =
+        "$hostUrl/api/v1/instances/$id/stream.audio"
+
     fun desktopH264Url(monitor: Int, width: Int, height: Int, fps: Int, bitrate: Int): String =
         "$hostUrl/api/v1/link/desktop/stream.h264?monitor=$monitor&width=$width&height=$height&fps=$fps&bitrate=$bitrate"
+
+    fun desktopAudioUrl(): String =
+        "$hostUrl/api/v1/link/desktop/stream.audio"
 
     suspend fun ping(): PingStats = withContext(Dispatchers.IO) {
         val t0 = System.nanoTime()
@@ -152,6 +167,28 @@ class AetherLinkClient(
         request("POST", "/api/v1/instances/$id/touch", body.toString())
     }
 
+    suspend fun sendMultiTouch(id: String, touches: List<TouchPointPayload>) =
+        withContext(Dispatchers.IO) {
+            val arr = JSONArray()
+            for (t in touches) {
+                arr.put(
+                    JSONObject().apply {
+                        put("pointer_id", t.pointerId.coerceIn(0, 9))
+                        put("x", t.x)
+                        put("y", t.y)
+                        put("action", t.action)
+                        put("pressure", if (t.action == "up") 0 else t.pressure)
+                    }
+                )
+            }
+            val body = JSONObject().apply { put("touches", arr) }
+            request("POST", "/api/v1/instances/$id/touch", body.toString())
+        }
+
+    suspend fun releaseInputs(id: String) = withContext(Dispatchers.IO) {
+        request("POST", "/api/v1/instances/$id/release-inputs", "{}")
+    }
+
     suspend fun sendSwipe(id: String, x1: Int, y1: Int, x2: Int, y2: Int, durationMs: Int = 180) =
         withContext(Dispatchers.IO) {
             val body = JSONObject().apply {
@@ -172,6 +209,45 @@ class AetherLinkClient(
     suspend fun sendClipboard(id: String, text: String) = withContext(Dispatchers.IO) {
         val body = JSONObject().apply { put("text", text) }
         request("POST", "/api/v1/instances/$id/clipboard", body.toString())
+    }
+
+    suspend fun sendGamepad(
+        id: String,
+        sequence: Int,
+        buttons: Int,
+        lx: Int,
+        ly: Int,
+        rx: Int = 0,
+        ry: Int = 0,
+        lt: Int = 0,
+        rt: Int = 0,
+    ) = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("sequence", sequence)
+            put("controller_id", 0)
+            put("buttons", buttons)
+            put("lx", lx)
+            put("ly", ly)
+            put("rx", rx)
+            put("ry", ry)
+            put("lt", lt)
+            put("rt", rt)
+            put("client_ts_ms", (System.currentTimeMillis() and 0xFFFF).toInt())
+        }
+        request("POST", "/api/v1/instances/$id/gamepad", body.toString())
+    }
+
+    suspend fun reportStreamQuality(
+        instanceId: String,
+        rttMs: Int,
+        packetLoss: Float,
+    ): JSONObject = withContext(Dispatchers.IO) {
+        val body = JSONObject().apply {
+            put("instance_id", instanceId)
+            put("rtt_ms", rttMs)
+            put("packet_loss", packetLoss.toDouble())
+        }
+        JSONObject(request("POST", "/api/v1/link/quality", body.toString()))
     }
 
     suspend fun sendDesktopClick(monitor: Int, nx: Float, ny: Float) = withContext(Dispatchers.IO) {
@@ -209,17 +285,13 @@ class AetherLinkClient(
 
     suspend fun fetchDesktopFrame(): Bitmap? = fetchImage("/api/v1/link/desktop/screen.png")
 
-    private fun ensureSecureTransport() {
-        if (!StreamMath.isTransportAllowed(hostUrl)) {
-            throw SecurityException("Cleartext HTTP is only allowed over loopback (ADB USB) or Tailscale WireGuard (100.64.0.0/10); use HTTPS for other hosts.")
-        }
-    }
-
     private suspend fun fetchImage(path: String): Bitmap? = withContext(Dispatchers.IO) {
-        ensureSecureTransport()
-        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
+        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
             requestMethod = "GET"
-            if (authToken.isNotBlank()) setRequestProperty("Authorization", "Bearer $authToken")
+            if (authToken.isNotBlank()) {
+                setRequestProperty("Authorization", "Bearer $authToken")
+                setRequestProperty("X-Aether-Nonce", java.util.UUID.randomUUID().toString())
+            }
             connectTimeout = 3000
             readTimeout = 4500
         }
@@ -231,11 +303,11 @@ class AetherLinkClient(
     }
 
     private fun request(method: String, path: String, body: String?, auth: Boolean = true): String {
-        ensureSecureTransport()
-        val conn = (URL("$hostUrl$path").openConnection() as HttpURLConnection).apply {
+        val conn = PinnedTls.openConnection("$hostUrl$path", pinnedCertSha256).apply {
             requestMethod = method
             if (auth && authToken.isNotBlank()) {
                 setRequestProperty("Authorization", "Bearer $authToken")
+                setRequestProperty("X-Aether-Nonce", java.util.UUID.randomUUID().toString())
             }
             setRequestProperty("Content-Type", "application/json")
             connectTimeout = 4000

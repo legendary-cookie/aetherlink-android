@@ -35,6 +35,8 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.VolumeOff
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -63,8 +65,10 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import java.util.concurrent.Executors
 import kotlin.math.roundToInt
 
 // Unified AetherDroid / AetherLink Theme Palette (Dark & Light — WCAG AA/AAA verified)
@@ -127,6 +131,7 @@ enum class QualityPreset(val label: String, val bitrate: Int, val sizeArg: Strin
     Low30("540p30", 2_000_000, "960x540", 30),
     Hd30("720p30", 3_500_000, "1280x720", 30),
     Hd60("720p60", 6_000_000, "1280x720", 60),
+    Fhd30("1080p30", 6_500_000, "1920x1080", 30),
     Fhd60("1080p60", 10_000_000, "1920x1080", 60),
 }
 
@@ -153,6 +158,7 @@ class MainActivity : ComponentActivity() {
         val autoDesktop = intent.getBooleanExtra("auto_desktop", false)
 
         val prefs = getSharedPreferences("aetherlink_v6", Context.MODE_PRIVATE)
+        val initCertPin = intent.getStringExtra("cert_pin") ?: prefs.getString("tls_pin", "").orEmpty()
         val startLight = when (initTheme) {
             "light" -> true
             "dark" -> false
@@ -193,11 +199,13 @@ class MainActivity : ComponentActivity() {
                         initHost = initHost,
                         initCode = initCode,
                         initToken = initToken,
+                        initCertPin = initCertPin,
                         initTab = initTab,
                         initGridCols = initGridCols,
                         autoStream = autoStream,
                         autoDesktop = autoDesktop,
                         isLight = isLight,
+                        onSaveCertPin = { pin -> prefs.edit().putString("tls_pin", pin).apply() },
                         onToggleTheme = {
                             isLight = !isLight
                             prefs.edit().putBoolean("light_theme", isLight).apply()
@@ -260,11 +268,13 @@ private fun AetherLinkRoot(
     initHost: String,
     initCode: String,
     initToken: String,
+    initCertPin: String,
     initTab: Int,
     initGridCols: Int,
     autoStream: Boolean,
     autoDesktop: Boolean,
     isLight: Boolean,
+    onSaveCertPin: (String) -> Unit,
     onToggleTheme: () -> Unit,
 ) {
     val p = LocalAetherPalette.current
@@ -273,6 +283,7 @@ private fun AetherLinkRoot(
     var hostUrl by remember { mutableStateOf(initHost) }
     var pairingCode by remember { mutableStateOf(initCode) }
     var token by remember { mutableStateOf(initToken) }
+    var certPin by remember { mutableStateOf(initCertPin) }
     var hostOnline by remember { mutableStateOf(false) }
     var networkRttMs by remember { mutableLongStateOf(0L) }
     var hwEncoder by remember { mutableStateOf("auto") }
@@ -288,7 +299,9 @@ private fun AetherLinkRoot(
     var recentSessions by remember { mutableStateOf<List<String>>(emptyList()) }
 
     val scope = rememberCoroutineScope()
-    val client = remember(hostUrl, token) { AetherLinkClient(hostUrl.trimEnd('/'), token.trim()) }
+    val client = remember(hostUrl, token, certPin) {
+        AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), certPin.trim().ifBlank { null })
+    }
 
     LaunchedEffect(activeInstance?.id, activeDesktop) {
         val inst = activeInstance
@@ -312,9 +325,9 @@ private fun AetherLinkRoot(
     }
 
     // Host state + instance list poller
-    LaunchedEffect(token, hostUrl) {
+    LaunchedEffect(token, hostUrl, certPin) {
         if (token.isBlank()) return@LaunchedEffect
-        val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim())
+        val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), certPin.trim().ifBlank { null })
         while (true) {
             runCatching { c.ping() }.onSuccess { ping ->
                 networkRttMs = ping.rttMs
@@ -339,9 +352,9 @@ private fun AetherLinkRoot(
     }
 
     // Dedicated adaptive thumbnail refresher for running instances (respects user refresh interval, ZERO stopped polling!)
-    LaunchedEffect(token, hostUrl, previewRefresh, activeInstance, activeDesktop, instances.size) {
+    LaunchedEffect(token, hostUrl, certPin, previewRefresh, activeInstance, activeDesktop, instances.size) {
         if (token.isBlank() || activeInstance != null || activeDesktop) return@LaunchedEffect
-        val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim())
+        val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), certPin.trim().ifBlank { null })
         while (true) {
             val running = instances.filter { it.state == "running" || it.state == "afk_headless" }
             if (running.isNotEmpty() && (previewRefresh != PreviewRefresh.Off || thumbnails.isEmpty())) {
@@ -365,6 +378,7 @@ private fun AetherLinkRoot(
                     activity = activity,
                     client = client,
                     token = token,
+                    pinnedCertSha256 = certPin.trim().ifBlank { null },
                     inst = activeInstance!!,
                     networkRttMs = networkRttMs,
                     onExit = {
@@ -377,6 +391,7 @@ private fun AetherLinkRoot(
                 ImmersiveDesktopStreamScreen(
                     client = client,
                     token = token,
+                    pinnedCertSha256 = certPin.trim().ifBlank { null },
                     monitors = monitors,
                     networkRttMs = networkRttMs,
                     hwEncoder = hwEncoder,
@@ -447,6 +462,7 @@ private fun AetherLinkRoot(
                                 hostUrl = hostUrl,
                                 pairingCode = pairingCode,
                                 token = token,
+                                certPin = certPin,
                                 statusNote = statusNote,
                                 isLight = isLight,
                                 onToggleTheme = onToggleTheme,
@@ -462,6 +478,10 @@ private fun AetherLinkRoot(
                                 },
                                 onCodeChange = { pairingCode = it },
                                 onTokenChange = { token = it },
+                                onCertPinChange = { newPin ->
+                                    certPin = newPin
+                                    onSaveCertPin(newPin.trim())
+                                },
                                 onPair = {
                                     scope.launch {
                                         runCatching { client.completePairing(pairingCode.trim(), Build.MODEL) }
@@ -1209,6 +1229,7 @@ private fun SettingsTab(
     hostUrl: String,
     pairingCode: String,
     token: String,
+    certPin: String,
     statusNote: String,
     isLight: Boolean,
     onToggleTheme: () -> Unit,
@@ -1216,6 +1237,7 @@ private fun SettingsTab(
     onHostUrlChange: (String) -> Unit,
     onCodeChange: (String) -> Unit,
     onTokenChange: (String) -> Unit,
+    onCertPinChange: (String) -> Unit,
     onPair: () -> Unit,
 ) {
     val p = LocalAetherPalette.current
@@ -1297,6 +1319,17 @@ private fun SettingsTab(
                 modifier = Modifier.fillMaxWidth(),
             )
         }
+        item {
+            OutlinedTextField(
+                value = certPin,
+                onValueChange = onCertPinChange,
+                label = { Text("TLS SHA-256 fingerprint (optional LAN Wi-Fi pin)") },
+                placeholder = { Text("64-hex SHA-256 from AetherDroid Desktop") },
+                shape = RoundedCornerShape(8.dp),
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth(),
+            )
+        }
     }
 }
 
@@ -1311,6 +1344,7 @@ private fun ImmersiveAndroidStreamScreen(
     activity: MainActivity,
     client: AetherLinkClient,
     token: String,
+    pinnedCertSha256: String?,
     inst: RemoteInstance,
     networkRttMs: Long,
     onExit: () -> Unit,
@@ -1347,17 +1381,82 @@ private fun ImmersiveAndroidStreamScreen(
     var stickOffset by remember {
         mutableStateOf(Offset(prefs.getFloat("${profKey}_lx", 0f), prefs.getFloat("${profKey}_ly", 0f)))
     }
+    var rStickOffset by remember {
+        mutableStateOf(Offset(prefs.getFloat("${profKey}_rsx", 0f), prefs.getFloat("${profKey}_rsy", 0f)))
+    }
+    var dpadOffset by remember {
+        mutableStateOf(Offset(prefs.getFloat("${profKey}_dpx", 0f), prefs.getFloat("${profKey}_dpy", 0f)))
+    }
     var padOffset by remember {
         mutableStateOf(Offset(prefs.getFloat("${profKey}_rx", 0f), prefs.getFloat("${profKey}_ry", 0f)))
     }
     var forcePortrait by remember { mutableStateOf(!isLandscapeGame) }
+    var profileToast by remember { mutableStateOf("") }
+
+    // Strictly bounded priority-preserving single-consumer FIFO input queue (replaces Channel.UNLIMITED):
+    // drops only stale CONTINUOUS moves/stick updates under backpressure and NEVER drops ESSENTIAL
+    // touch/key/button releases or final closeWithRelease().
+    val inputQueue = remember(inst.id) {
+        val dispatcher = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "AetherLink-InputFIFO").apply { isDaemon = true }
+        }.asCoroutineDispatcher()
+        BoundedInputQueue(
+            dispatcher = dispatcher,
+            maxCapacity = 64,
+            essentialReserve = 32,
+            onCloseDispatcher = { dispatcher.close() },
+        )
+    }
+
+    // Live simultaneous gamepad state dispatched via /api/v1/instances/{id}/gamepad (slots 6..=9)
+    var gpSeq by remember { mutableIntStateOf(0) }
+    var gpButtons by remember { mutableIntStateOf(0) }
+    var gpLx by remember { mutableIntStateOf(0) }
+    var gpLy by remember { mutableIntStateOf(0) }
+    var gpRx by remember { mutableIntStateOf(0) }
+    var gpRy by remember { mutableIntStateOf(0) }
+    var gpLt by remember { mutableIntStateOf(0) }
+    var gpRt by remember { mutableIntStateOf(0) }
+
+    fun pushGamepadPacket(priority: InputPriority = InputPriority.ESSENTIAL) {
+        gpSeq = (gpSeq + 1) and 0xFFFF
+        val seq = gpSeq
+        val btns = gpButtons
+        val lx = gpLx
+        val ly = gpLy
+        val rx = gpRx
+        val ry = gpRy
+        val lt = gpLt
+        val rt = gpRt
+        inputQueue.enqueue(priority) {
+            client.sendGamepad(inst.id, seq, btns, lx, ly, rx, ry, lt, rt)
+        }
+    }
 
     var telemetry by remember { mutableStateOf(StreamTelemetry()) }
+    var audioTelemetry by remember { mutableStateOf(AudioTelemetry()) }
+    var audioMuted by remember { mutableStateOf(false) }
     var useJpegFallback by remember { mutableStateOf(false) }
     var jpegFrame by remember { mutableStateOf<Bitmap?>(null) }
     var streamState by remember { mutableStateOf("Connecting") }
-    var dragStart by remember { mutableStateOf<Offset?>(null) }
-    var dragEnd by remember { mutableStateOf<Offset?>(null) }
+
+    // Synchronized remote guest audio player (DEF-LINK-001)
+    val audioPlayer = remember(inst.id, token, pinnedCertSha256) {
+        AudioStreamPlayer(
+            streamUrl = client.instanceAudioUrl(inst.id),
+            token = token,
+            pinnedCertSha256 = pinnedCertSha256,
+            videoClockProvider = { telemetry.streamClockUs to telemetry.streamElapsedUs },
+            onTelemetry = { audioTelemetry = it },
+        )
+    }
+    DisposableEffect(audioPlayer) {
+        audioPlayer.start()
+        onDispose { audioPlayer.stop() }
+    }
+    LaunchedEffect(audioPlayer, audioMuted) {
+        audioPlayer.setMuted(audioMuted)
+    }
 
     fun saveGameProfile() {
         prefs.edit()
@@ -1368,12 +1467,65 @@ private fun ImmersiveAndroidStreamScreen(
             .putFloat("${profKey}_bscale", buttonScale)
             .putFloat("${profKey}_lx", stickOffset.x)
             .putFloat("${profKey}_ly", stickOffset.y)
+            .putFloat("${profKey}_rsx", rStickOffset.x)
+            .putFloat("${profKey}_rsy", rStickOffset.y)
+            .putFloat("${profKey}_dpx", dpadOffset.x)
+            .putFloat("${profKey}_dpy", dpadOffset.y)
             .putFloat("${profKey}_rx", padOffset.x)
             .putFloat("${profKey}_ry", padOffset.y)
             .apply()
     }
 
-    // Wire external Bluetooth / USB controller events
+    fun exportProfileJson(): String = org.json.JSONObject().apply {
+        put("scale_mode", scaleMode.name)
+        put("rstick", showRightStick)
+        put("dpad", showDpad)
+        put("alpha", overlayAlpha.toDouble())
+        put("bscale", buttonScale.toDouble())
+        put("lx", stickOffset.x.toDouble())
+        put("ly", stickOffset.y.toDouble())
+        put("rsx", rStickOffset.x.toDouble())
+        put("rsy", rStickOffset.y.toDouble())
+        put("dpx", dpadOffset.x.toDouble())
+        put("dpy", dpadOffset.y.toDouble())
+        put("rx", padOffset.x.toDouble())
+        put("ry", padOffset.y.toDouble())
+    }.toString()
+
+    fun importProfileJson(raw: String): Boolean = runCatching {
+        val obj = org.json.JSONObject(raw)
+        DisplayScaleMode.entries.find { it.name == obj.optString("scale_mode") }?.let { scaleMode = it }
+        showRightStick = obj.optBoolean("rstick", showRightStick)
+        showDpad = obj.optBoolean("dpad", showDpad)
+        overlayAlpha = obj.optDouble("alpha", overlayAlpha.toDouble()).toFloat().coerceIn(0.25f, 1.0f)
+        buttonScale = obj.optDouble("bscale", buttonScale.toDouble()).toFloat().coerceIn(0.75f, 1.35f)
+        stickOffset = Offset(obj.optDouble("lx", 0.0).toFloat(), obj.optDouble("ly", 0.0).toFloat())
+        rStickOffset = Offset(obj.optDouble("rsx", 0.0).toFloat(), obj.optDouble("rsy", 0.0).toFloat())
+        dpadOffset = Offset(obj.optDouble("dpx", 0.0).toFloat(), obj.optDouble("dpy", 0.0).toFloat())
+        padOffset = Offset(obj.optDouble("rx", 0.0).toFloat(), obj.optDouble("ry", 0.0).toFloat())
+        saveGameProfile()
+        true
+    }.getOrDefault(false)
+
+    // Periodic live AIMD stream-quality feedback loop to host daemon
+    LaunchedEffect(inst.id, streamState) {
+        while (streamState == "Live") {
+            delay(4000)
+            val total = (telemetry.fps.coerceAtLeast(1) * 4) + telemetry.droppedFrames
+            val loss = (telemetry.droppedFrames.toFloat() / total.coerceAtLeast(1)).coerceIn(0f, 1f)
+            runCatching { client.reportStreamQuality(inst.id, networkRttMs.toInt(), loss) }
+        }
+    }
+
+    // Enqueue final release-inputs and close the bounded FIFO queue on dispose so every pending
+    // essential transition finishes in order, releaseInputs runs LAST, and stale moves are dropped.
+    DisposableEffect(inst.id) {
+        onDispose {
+            inputQueue.closeWithRelease { client.releaseInputs(inst.id) }
+        }
+    }
+
+    // Wire external Bluetooth / USB controller events through the same FIFO input queue
     DisposableEffect(inst.id) {
         activity.externalKeyHandler = { kc ->
             val mapped = when (kc) {
@@ -1386,7 +1538,7 @@ private fun ImmersiveAndroidStreamScreen(
                 else -> null
             }
             if (mapped != null) {
-                scope.launch { runCatching { client.sendTap(inst.id, mapped.first, mapped.second) } }
+                inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendTap(inst.id, mapped.first, mapped.second) }
             }
         }
         activity.externalAxisHandler = { ax, ay ->
@@ -1394,7 +1546,7 @@ private fun ImmersiveAndroidStreamScreen(
             val cy = (inst.height * 0.74).toInt()
             val tx = (cx + (ax * 140f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
             val ty = (cy + (ay * 140f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-            scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+            inputQueue.enqueue(InputPriority.CONTINUOUS) { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) }
         }
         onDispose {
             activity.externalKeyHandler = null
@@ -1441,37 +1593,65 @@ private fun ImmersiveAndroidStreamScreen(
         val videoWdp = with(density) { videoBox.width.toDp() }
         val videoHdp = with(density) { videoBox.height.toDp() }
 
-        // Touch/Swipe capture layer (strictly disabled in ViewOnly & EditLayout modes!)
+        // Real simultaneous multi-touch capture layer (strictly disabled in ViewOnly & EditLayout modes!)
         Box(
             modifier = Modifier
                 .fillMaxSize()
                 .pointerInput(inst.id, editLayout, inputMode, videoBox) {
                     if (editLayout || inputMode == InputMode.ViewOnly) return@pointerInput
-                    detectTapGestures { offset ->
-                        StreamMath.mapScreenToGuest(offset.x, offset.y, videoBox, inst.width, inst.height)?.let { (x, y) ->
-                            scope.launch { runCatching { client.sendTap(inst.id, x, y) } }
-                        }
-                    }
-                }
-                .pointerInput(inst.id, editLayout, inputMode, videoBox) {
-                    if (editLayout || inputMode == InputMode.ViewOnly) return@pointerInput
-                    detectDragGestures(
-                        onDragStart = { dragStart = it; dragEnd = it },
-                        onDrag = { change, _ -> dragEnd = change.position },
-                        onDragEnd = {
-                            val s = dragStart
-                            val e = dragEnd
-                            if (s != null && e != null) {
-                                val p1 = StreamMath.mapScreenToGuest(s.x, s.y, videoBox, inst.width, inst.height)
-                                val p2 = StreamMath.mapScreenToGuest(e.x, e.y, videoBox, inst.width, inst.height)
-                                if (p1 != null && p2 != null) {
-                                    scope.launch { runCatching { client.sendSwipe(inst.id, p1.first, p1.second, p2.first, p2.second) } }
+                    val activePointers = mutableMapOf<Long, Pair<Int, Pair<Int, Int>>>()
+                    var lastMoveMs = 0L
+                    awaitPointerEventScope {
+                        while (true) {
+                            val event = awaitPointerEvent()
+                            val batch = mutableListOf<TouchPointPayload>()
+                            val now = System.currentTimeMillis()
+                            var hasDown = false
+                            var hasUp = false
+                            for (chg in event.changes) {
+                                val pid = chg.id.value
+                                val mapped = StreamMath.mapScreenToGuest(
+                                    chg.position.x,
+                                    chg.position.y,
+                                    videoBox,
+                                    inst.width,
+                                    inst.height,
+                                )
+                                if (chg.pressed && !chg.previousPressed) {
+                                    if (mapped != null) {
+                                        val usedSlots = activePointers.values.map { it.first }.toSet()
+                                        val slot = (0..4).firstOrNull { it !in usedSlots } ?: 0
+                                        activePointers[pid] = slot to mapped
+                                        batch.add(TouchPointPayload(slot, mapped.first, mapped.second, "down"))
+                                        hasDown = true
+                                    }
+                                } else if (!chg.pressed && chg.previousPressed) {
+                                    val prev = activePointers.remove(pid)
+                                    if (prev != null) {
+                                        val pt = mapped ?: prev.second
+                                        batch.add(TouchPointPayload(prev.first, pt.first, pt.second, "up", 0))
+                                        hasUp = true
+                                    }
+                                } else if (chg.pressed) {
+                                    val prev = activePointers[pid]
+                                    if (prev != null && mapped != null && now - lastMoveMs >= 24L) {
+                                        activePointers[pid] = prev.first to mapped
+                                        batch.add(TouchPointPayload(prev.first, mapped.first, mapped.second, "move"))
+                                    }
                                 }
                             }
-                            dragStart = null
-                            dragEnd = null
-                        },
-                    )
+                            if (batch.isNotEmpty()) {
+                                if (!hasDown && !hasUp) lastMoveMs = now
+                                val sendList = batch.toList()
+                                val prio = when {
+                                    hasUp -> InputPriority.ESSENTIAL_RELEASE
+                                    hasDown -> InputPriority.ESSENTIAL
+                                    else -> InputPriority.CONTINUOUS
+                                }
+                                inputQueue.enqueue(prio) { client.sendMultiTouch(inst.id, sendList) }
+                            }
+                        }
+                    }
                 },
         ) {
             // 1. EXACT ZERO-CROP Hardware-Decoded H.264 Video SurfaceView!
@@ -1495,6 +1675,7 @@ private fun ImmersiveAndroidStreamScreen(
                                                 streamState = "Live"
                                             },
                                             onFallbackNeeded = { useJpegFallback = true },
+                                            pinnedCertSha256 = pinnedCertSha256,
                                         ).also { it.start() }
                                     }
                                     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
@@ -1560,48 +1741,62 @@ private fun ImmersiveAndroidStreamScreen(
 
             // 3. Full Pro Movable Virtual Gamepad (auto-hidden in ViewOnly / ExternalController / DirectTouch)
             if (inputMode == InputMode.VirtualGamepad) {
-                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right)
+                // Shoulder & Trigger Buttons (L1/L2 top-left, R1/R2 top-right) with cutout safe-area insets
                 Row(
-                    modifier = Modifier.align(Alignment.TopStart).padding(start = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .displayCutoutPadding()
+                        .padding(start = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("L1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) } }
+                        inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) }
                     }
                     ShoulderPill("L2", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.22).toInt(), (inst.height * 0.25).toInt()) } }
+                        gpLt = 240; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(90); gpLt = 0; pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                 }
                 Row(
-                    modifier = Modifier.align(Alignment.TopEnd).padding(end = 18.dp, top = 12.dp),
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .displayCutoutPadding()
+                        .padding(end = 18.dp, top = 12.dp),
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("R2", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.78).toInt(), (inst.height * 0.25).toInt()) } }
+                        gpRt = 240; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(90); gpRt = 0; pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     ShoulderPill("R1", overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) } }
+                        inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) }
                     }
                 }
 
-                // Subtle Select / Start center-bottom pills
+                // Subtle Select / Start center-bottom pills cleared cleanly above system navigation bar
                 Row(
-                    modifier = Modifier.align(Alignment.BottomCenter).padding(bottom = 10.dp),
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
+                        .padding(bottom = 16.dp),
                     horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
                     ShoulderPill("SELECT", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 4) } }
+                        inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 4) }
                     }
                     ShoulderPill("START", overlayAlpha * 0.85f) {
-                        scope.launch { runCatching { client.sendKey(inst.id, 82) } }
+                        inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 82) }
                     }
                 }
 
-                // REAL MOVABLE LEFT ANALOG STICK (Thumb knob visually tracks finger inside circle!)
+                // REAL MOVABLE LEFT ANALOG STICK wired to persistent gRPC gamepad slots (6..=9)
                 MovableAnalogStick(
                     label = "L",
                     modifier = Modifier
                         .align(Alignment.BottomStart)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(start = 24.dp, bottom = 22.dp)
                         .offset { IntOffset(stickOffset.x.roundToInt(), stickOffset.y.roundToInt()) },
                     sizeDp = 112.dp * buttonScale,
@@ -1609,63 +1804,71 @@ private fun ImmersiveAndroidStreamScreen(
                     editLayout = editLayout,
                     onMoveControl = { stickOffset += it },
                     onVectorChanged = { nx, ny ->
-                        val cx = (inst.width * 0.16).toInt()
-                        val cy = (inst.height * 0.74).toInt()
-                        val tx = (cx + (nx * 165f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
-                        val ty = (cy + (ny * 165f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-                        scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 110) } }
+                        gpLx = (nx * 32767f).roundToInt().coerceIn(-32767, 32767)
+                        gpLy = (-ny * 32767f).roundToInt().coerceIn(-32767, 32767)
+                        val isRelease = gpLx == 0 && gpLy == 0
+                        pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL_RELEASE else InputPriority.CONTINUOUS)
                     },
                 )
 
-                // Optional D-Pad (when toggled in session menu)
+                // Optional D-Pad (movable in editLayout mode!)
                 if (showDpad) {
                     Box(
                         modifier = Modifier
                             .align(Alignment.CenterStart)
                             .padding(start = 20.dp)
-                            .size(96.dp * buttonScale),
+                            .offset { IntOffset(dpadOffset.x.roundToInt(), dpadOffset.y.roundToInt()) }
+                            .size(96.dp * buttonScale)
+                            .pointerInput(editLayout) {
+                                if (!editLayout) return@pointerInput
+                                detectDragGestures { _, d -> dpadOffset += d }
+                            },
                     ) {
                         val b = 30.dp * buttonScale
                         OverlayButton("▲", Alignment.TopCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 19) } }
+                            inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 19) }
                         }
                         OverlayButton("▼", Alignment.BottomCenter, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 20) } }
+                            inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 20) }
                         }
                         OverlayButton("◀", Alignment.CenterStart, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 21) } }
+                            inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 21) }
                         }
                         OverlayButton("▶", Alignment.CenterEnd, b, overlayAlpha) {
-                            scope.launch { runCatching { client.sendKey(inst.id, 22) } }
+                            inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 22) }
                         }
                     }
                 }
 
-                // Optional Right Analog Stick (for camera / twin-stick games)
+                // Optional Right Analog Stick (movable in editLayout mode + live gamepad right stick!)
                 if (showRightStick) {
                     MovableAnalogStick(
                         label = "R",
                         modifier = Modifier
                             .align(Alignment.BottomEnd)
-                            .padding(end = 186.dp, bottom = 22.dp),
+                            .navigationBarsPadding()
+                            .displayCutoutPadding()
+                            .padding(end = 186.dp, bottom = 22.dp)
+                            .offset { IntOffset(rStickOffset.x.roundToInt(), rStickOffset.y.roundToInt()) },
                         sizeDp = 92.dp * buttonScale,
                         alpha = overlayAlpha,
-                        editLayout = false,
-                        onMoveControl = {},
+                        editLayout = editLayout,
+                        onMoveControl = { rStickOffset += it },
                         onVectorChanged = { nx, ny ->
-                            val cx = (inst.width * 0.65).toInt()
-                            val cy = (inst.height * 0.50).toInt()
-                            val tx = (cx + (nx * 180f).toInt()).coerceIn(0, (inst.width - 1).coerceAtLeast(0))
-                            val ty = (cy + (ny * 150f).toInt()).coerceIn(0, (inst.height - 1).coerceAtLeast(0))
-                            scope.launch { runCatching { client.sendSwipe(inst.id, cx, cy, tx, ty, 90) } }
+                            gpRx = (nx * 32767f).roundToInt().coerceIn(-32767, 32767)
+                            gpRy = (-ny * 32767f).roundToInt().coerceIn(-32767, 32767)
+                            val isRelease = gpRx == 0 && gpRy == 0
+                            pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL_RELEASE else InputPriority.CONTINUOUS)
                         },
                     )
                 }
 
-                // Right A/B/X/Y Cluster (draggable in editLayout mode!)
+                // Right A/B/X/Y Cluster (draggable in editLayout mode + wired to gamepad packet!)
                 Box(
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
+                        .navigationBarsPadding()
+                        .displayCutoutPadding()
                         .padding(end = 24.dp, bottom = 18.dp)
                         .offset { IntOffset(padOffset.x.roundToInt(), padOffset.y.roundToInt()) }
                         .size(144.dp * buttonScale)
@@ -1676,16 +1879,20 @@ private fun ImmersiveAndroidStreamScreen(
                 ) {
                     val btnSz = 46.dp * buttonScale
                     OverlayButton("Y", Alignment.TopCenter, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.58).toInt()) } }
+                        gpButtons = gpButtons or 0x8000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x8000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("X", Alignment.CenterStart, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.76).toInt(), (inst.height * 0.68).toInt()) } }
+                        gpButtons = gpButtons or 0x4000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x4000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("B", Alignment.CenterEnd, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.92).toInt(), (inst.height * 0.68).toInt()) } }
+                        gpButtons = gpButtons or 0x2000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x2000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("A", Alignment.BottomCenter, btnSz, overlayAlpha) {
-                        scope.launch { runCatching { client.sendTap(inst.id, (inst.width * 0.84).toInt(), (inst.height * 0.78).toInt()) } }
+                        gpButtons = gpButtons or 0x1000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x1000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                 }
             }
@@ -1707,10 +1914,10 @@ private fun ImmersiveAndroidStreamScreen(
                             Column {
                                 Text(inst.name, color = DarkPalette.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
                                 Text(
-                                    "RTT ${networkRttMs}ms · Decode ${telemetry.decodeMs}ms · ${telemetry.codec} · ${telemetry.fps} FPS",
+                                    "RTT ${networkRttMs}ms · Dec ${telemetry.decodeMs}ms · Audio ${if (audioMuted) "Muted" else if (audioTelemetry.connected) "${audioTelemetry.bufferMs}ms" else audioTelemetry.source} · A/V ${audioTelemetry.avOffsetMs}ms · ${telemetry.fps} FPS",
                                     color = DarkPalette.muted,
                                     fontFamily = FontFamily.Monospace,
-                                    fontSize = 10.5.sp,
+                                    fontSize = 10.sp,
                                 )
                             }
                             IconButton(onClick = { showMenu = false }, modifier = Modifier.size(30.dp)) {
@@ -1774,14 +1981,50 @@ private fun ImmersiveAndroidStreamScreen(
                                     modifier = Modifier.weight(1f),
                                 )
                             }
+                            Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Text("Size", color = DarkPalette.muted, fontSize = 10.5.sp)
+                                Slider(
+                                    value = buttonScale,
+                                    onValueChange = { buttonScale = it },
+                                    onValueChangeFinished = { saveGameProfile() },
+                                    valueRange = 0.75f..1.35f,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(android.content.ClipData.newPlainText("aetherlink-profile", exportProfileJson()))
+                                        profileToast = "Profile exported"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Export", fontSize = 10.5.sp) }
+                                OutlinedButton(
+                                    onClick = {
+                                        val cm = ctx.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        val raw = cm.primaryClip?.getItemAt(0)?.coerceToText(ctx)?.toString().orEmpty()
+                                        profileToast = if (importProfileJson(raw)) "Profile imported" else "Invalid JSON"
+                                    },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
+                                ) { Text("Import", fontSize = 10.5.sp) }
+                            }
+                            if (profileToast.isNotEmpty()) {
+                                Text(profileToast, color = DarkPalette.accent, fontSize = 10.5.sp)
+                            }
                         }
 
                         Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
                             Row(horizontalArrangement = Arrangement.spacedBy(2.dp)) {
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 4) } } }, modifier = Modifier.size(36.dp)) {
+                                IconButton(onClick = { audioMuted = !audioMuted }, modifier = Modifier.size(36.dp)) {
+                                    Icon(
+                                        if (audioMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                        contentDescription = if (audioMuted) "Unmute audio" else "Mute audio",
+                                        tint = if (audioMuted) DarkPalette.warn else DarkPalette.online,
+                                    )
+                                }
+                                IconButton(onClick = { inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 4) } }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Back", tint = DarkPalette.text)
                                 }
-                                IconButton(onClick = { scope.launch { runCatching { client.sendKey(inst.id, 3) } } }, modifier = Modifier.size(36.dp)) {
+                                IconButton(onClick = { inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendKey(inst.id, 3) } }, modifier = Modifier.size(36.dp)) {
                                     Icon(Icons.Rounded.Home, contentDescription = "Home", tint = DarkPalette.text)
                                 }
                                 IconButton(onClick = { forcePortrait = !forcePortrait }, modifier = Modifier.size(36.dp)) {
@@ -1875,14 +2118,14 @@ private fun MovableAnalogStick(
                     },
                     onDragEnd = {
                         if (!editLayout) {
-                            val vec = StreamMath.computeAnalogVector(accum.x, accum.y, maxRadiusPx)
-                            if (vec.normX != 0f || vec.normY != 0f) {
-                                onVectorChanged(vec.normX, vec.normY)
-                            }
+                            onVectorChanged(0f, 0f)
                             knobOffset = Offset.Zero
                         }
                     },
-                    onDragCancel = { knobOffset = Offset.Zero },
+                    onDragCancel = {
+                        if (!editLayout) onVectorChanged(0f, 0f)
+                        knobOffset = Offset.Zero
+                    },
                 )
             },
         contentAlignment = Alignment.Center,
@@ -1983,6 +2226,7 @@ private fun BoxScope.OverlayButton(
 private fun ImmersiveDesktopStreamScreen(
     client: AetherLinkClient,
     token: String,
+    pinnedCertSha256: String?,
     monitors: List<RemoteMonitor>,
     networkRttMs: Long,
     hwEncoder: String,
@@ -2000,6 +2244,24 @@ private fun ImmersiveDesktopStreamScreen(
     var fallbackBmp by remember { mutableStateOf<Bitmap?>(null) }
     var denied by remember { mutableStateOf(false) }
     var telemetry by remember { mutableStateOf(StreamTelemetry()) }
+    var desktopAudioMuted by remember { mutableStateOf(false) }
+
+    // Synchronized Windows desktop loopback audio player (DEF-LINK-001)
+    val desktopAudioPlayer = remember(token, pinnedCertSha256) {
+        AudioStreamPlayer(
+            streamUrl = client.desktopAudioUrl(),
+            token = token,
+            pinnedCertSha256 = pinnedCertSha256,
+            videoClockProvider = { telemetry.streamClockUs to telemetry.streamElapsedUs },
+        )
+    }
+    DisposableEffect(desktopAudioPlayer) {
+        desktopAudioPlayer.start()
+        onDispose { desktopAudioPlayer.stop() }
+    }
+    LaunchedEffect(desktopAudioPlayer, desktopAudioMuted) {
+        desktopAudioPlayer.setMuted(desktopAudioMuted)
+    }
 
     val url = remember(selectedMonitor) {
         client.desktopH264Url(selectedMonitor, 1280, 720, 30, 6_000_000)
@@ -2080,6 +2342,7 @@ private fun ImmersiveDesktopStreamScreen(
                                             height = 720,
                                             onStats = { telemetry = it },
                                             onFallbackNeeded = { useFallback = true },
+                                            pinnedCertSha256 = pinnedCertSha256,
                                         ).also { it.start() }
                                     }
                                     override fun surfaceChanged(h: SurfaceHolder, f: Int, w: Int, ht: Int) {}
@@ -2156,6 +2419,17 @@ private fun ImmersiveDesktopStreamScreen(
                     onClick = { scope.launch { runCatching { client.sendDesktopInput(selectedMonitor, "scroll", wheelDelta = -240) } } },
                     modifier = Modifier.size(26.dp),
                 ) { Icon(Icons.Rounded.KeyboardArrowDown, contentDescription = "Scroll down", tint = DarkPalette.text, modifier = Modifier.size(16.dp)) }
+                IconButton(
+                    onClick = { desktopAudioMuted = !desktopAudioMuted },
+                    modifier = Modifier.size(26.dp),
+                ) {
+                    Icon(
+                        if (desktopAudioMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (desktopAudioMuted) "Unmute desktop audio" else "Mute desktop audio",
+                        tint = if (desktopAudioMuted) DarkPalette.warn else DarkPalette.online,
+                        modifier = Modifier.size(15.dp),
+                    )
+                }
                 IconButton(
                     onClick = { showKeyboardSheet = !showKeyboardSheet },
                     modifier = Modifier.size(26.dp),
