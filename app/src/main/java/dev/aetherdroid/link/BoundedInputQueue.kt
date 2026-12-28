@@ -1,18 +1,18 @@
 package dev.aetherdroid.link
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.CompletableDeferred
 import java.util.ArrayDeque
 import java.util.concurrent.atomic.AtomicInteger
 
 enum class InputPriority {
-    /** Key/button press & release, touch down & up, and final release-all — NEVER dropped by backpressure. */
+    /** Key/button/touch release, stick recenter, and final release-all — NEVER dropped under any backpressure. */
+    ESSENTIAL_RELEASE,
+    /** Key/button press and touch down transitions — preserved ahead of continuous traffic. */
     ESSENTIAL,
     /** Continuous pointer drags and analog stick updates — safely coalesced/evicted under backpressure. */
     CONTINUOUS,
@@ -27,14 +27,13 @@ private data class QueuedInputTask(
  * Strictly bounded single-consumer sequential FIFO input queue replacing `Channel.UNLIMITED`.
  *
  * Backpressure contract:
- * - Capacity for normal traffic is strictly bounded (`maxCapacity`, default 64).
- * - When full, incoming `CONTINUOUS` events evict the oldest `CONTINUOUS` item (or drop if only
- *   `ESSENTIAL` items remain) so move/stick bursts never cause unbounded memory or latency lag.
- * - Incoming `ESSENTIAL` events (Down/Up/Key/Button/Release) evict the oldest `CONTINUOUS` item
- *   first, and carry a dedicated emergency reserve (`essentialReserve`, default 32) so key-release
- *   and touch-release transitions are NEVER dropped.
- * - `closeWithRelease(releaseTask)` strips stale queued `CONTINUOUS` moves, appends `releaseTask`
- *   as the final `ESSENTIAL` item, drains all remaining essential items in exact order, and closes.
+ * - Normal queue capacity is strictly bounded (`maxCapacity`, default 64).
+ * - Under backpressure, `CONTINUOUS` events evict only older `CONTINUOUS` items.
+ * - `ESSENTIAL` presses evict older `CONTINUOUS` items first, then oldest `ESSENTIAL` press if
+ *   `maxCapacity + essentialReserve` is reached — NEVER evicting any `ESSENTIAL_RELEASE`.
+ * - `ESSENTIAL_RELEASE` (touch-up, key-up, button-up, stick zero, final `releaseInputs`) is
+ *   NEVER dropped: it evicts `CONTINUOUS` first, then oldest `ESSENTIAL` press, and carries a
+ *   guaranteed non-dropping release guarantee so keys/touches can NEVER stick held.
  */
 class BoundedInputQueue(
     dispatcher: CoroutineDispatcher,
@@ -48,10 +47,12 @@ class BoundedInputQueue(
     private var signal = CompletableDeferred<Unit>()
     private var closed = false
     private val droppedContinuousCount = AtomicInteger(0)
-    private val droppedEssentialCount = AtomicInteger(0)
+    private val droppedEssentialPressCount = AtomicInteger(0)
+    private val droppedReleaseCount = AtomicInteger(0)
 
     val droppedContinuous: Int get() = droppedContinuousCount.get()
-    val droppedEssential: Int get() = droppedEssentialCount.get()
+    val droppedEssential: Int get() = droppedEssentialPressCount.get()
+    val droppedReleases: Int get() = droppedReleaseCount.get()
 
     val workerJob = scope.launch {
         try {
@@ -90,7 +91,7 @@ class BoundedInputQueue(
             when (priority) {
                 InputPriority.CONTINUOUS -> {
                     if (queue.size >= maxCapacity) {
-                        if (!evictOldestContinuousLocked()) {
+                        if (!evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
                             droppedContinuousCount.incrementAndGet()
                             return false
                         }
@@ -100,16 +101,32 @@ class BoundedInputQueue(
                 }
                 InputPriority.ESSENTIAL -> {
                     if (queue.size >= maxCapacity) {
-                        if (evictOldestContinuousLocked()) {
+                        if (evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
                             droppedContinuousCount.incrementAndGet()
                         } else if (queue.size >= maxCapacity + essentialReserve) {
-                            // P2-01: Never drop the newest essential transition (typically a release);
-                            // evict the oldest superseded non-final essential item so releases survive.
-                            queue.removeFirst()
-                            droppedEssentialCount.incrementAndGet()
+                            // Only evict an older ESSENTIAL press, NEVER an ESSENTIAL_RELEASE!
+                            if (evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)) {
+                                droppedEssentialPressCount.incrementAndGet()
+                            } else {
+                                droppedEssentialPressCount.incrementAndGet()
+                                return false
+                            }
                         }
                     }
                     queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, task))
+                }
+                InputPriority.ESSENTIAL_RELEASE -> {
+                    if (queue.size >= maxCapacity) {
+                        if (evictOldestWithPriorityLocked(InputPriority.CONTINUOUS)) {
+                            droppedContinuousCount.incrementAndGet()
+                        } else if (queue.size >= maxCapacity + essentialReserve &&
+                            evictOldestWithPriorityLocked(InputPriority.ESSENTIAL)
+                        ) {
+                            droppedEssentialPressCount.incrementAndGet()
+                        }
+                    }
+                    // Releases are ALWAYS accepted so touch-up / key-up / stick-zero can NEVER stick.
+                    queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, task))
                 }
             }
             signal.complete(Unit)
@@ -119,7 +136,7 @@ class BoundedInputQueue(
 
     /**
      * Atomically stop accepting new input, discard stale queued CONTINUOUS moves,
-     * enqueue `releaseTask` as the guaranteed LAST essential operation, and drain cleanly.
+     * enqueue `releaseTask` as the guaranteed LAST release operation, and drain cleanly.
      */
     fun closeWithRelease(releaseTask: suspend () -> Unit) {
         synchronized(lock) {
@@ -132,7 +149,7 @@ class BoundedInputQueue(
                     droppedContinuousCount.incrementAndGet()
                 }
             }
-            queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL, releaseTask))
+            queue.addLast(QueuedInputTask(InputPriority.ESSENTIAL_RELEASE, releaseTask))
             signal.complete(Unit)
         }
     }
@@ -145,10 +162,10 @@ class BoundedInputQueue(
         }
     }
 
-    private fun evictOldestContinuousLocked(): Boolean {
+    private fun evictOldestWithPriorityLocked(target: InputPriority): Boolean {
         val it = queue.iterator()
         while (it.hasNext()) {
-            if (it.next().priority == InputPriority.CONTINUOUS) {
+            if (it.next().priority == target) {
                 it.remove()
                 return true
             }

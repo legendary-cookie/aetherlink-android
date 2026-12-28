@@ -1606,7 +1606,8 @@ private fun ImmersiveAndroidStreamScreen(
                             val event = awaitPointerEvent()
                             val batch = mutableListOf<TouchPointPayload>()
                             val now = System.currentTimeMillis()
-                            var hasTransition = false
+                            var hasDown = false
+                            var hasUp = false
                             for (chg in event.changes) {
                                 val pid = chg.id.value
                                 val mapped = StreamMath.mapScreenToGuest(
@@ -1622,14 +1623,14 @@ private fun ImmersiveAndroidStreamScreen(
                                         val slot = (0..4).firstOrNull { it !in usedSlots } ?: 0
                                         activePointers[pid] = slot to mapped
                                         batch.add(TouchPointPayload(slot, mapped.first, mapped.second, "down"))
-                                        hasTransition = true
+                                        hasDown = true
                                     }
                                 } else if (!chg.pressed && chg.previousPressed) {
                                     val prev = activePointers.remove(pid)
                                     if (prev != null) {
                                         val pt = mapped ?: prev.second
                                         batch.add(TouchPointPayload(prev.first, pt.first, pt.second, "up", 0))
-                                        hasTransition = true
+                                        hasUp = true
                                     }
                                 } else if (chg.pressed) {
                                     val prev = activePointers[pid]
@@ -1640,9 +1641,13 @@ private fun ImmersiveAndroidStreamScreen(
                                 }
                             }
                             if (batch.isNotEmpty()) {
-                                if (!hasTransition) lastMoveMs = now
+                                if (!hasDown && !hasUp) lastMoveMs = now
                                 val sendList = batch.toList()
-                                val prio = if (hasTransition) InputPriority.ESSENTIAL else InputPriority.CONTINUOUS
+                                val prio = when {
+                                    hasUp -> InputPriority.ESSENTIAL_RELEASE
+                                    hasDown -> InputPriority.ESSENTIAL
+                                    else -> InputPriority.CONTINUOUS
+                                }
                                 inputQueue.enqueue(prio) { client.sendMultiTouch(inst.id, sendList) }
                             }
                         }
@@ -1748,8 +1753,8 @@ private fun ImmersiveAndroidStreamScreen(
                         inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendTap(inst.id, (inst.width * 0.14).toInt(), (inst.height * 0.25).toInt()) }
                     }
                     ShoulderPill("L2", overlayAlpha) {
-                        gpLt = 240; pushGamepadPacket()
-                        scope.launch { delay(90); gpLt = 0; pushGamepadPacket() }
+                        gpLt = 240; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(90); gpLt = 0; pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                 }
                 Row(
@@ -1760,8 +1765,8 @@ private fun ImmersiveAndroidStreamScreen(
                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                 ) {
                     ShoulderPill("R2", overlayAlpha) {
-                        gpRt = 240; pushGamepadPacket()
-                        scope.launch { delay(90); gpRt = 0; pushGamepadPacket() }
+                        gpRt = 240; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(90); gpRt = 0; pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     ShoulderPill("R1", overlayAlpha) {
                         inputQueue.enqueue(InputPriority.ESSENTIAL) { client.sendTap(inst.id, (inst.width * 0.86).toInt(), (inst.height * 0.25).toInt()) }
@@ -1802,7 +1807,7 @@ private fun ImmersiveAndroidStreamScreen(
                         gpLx = (nx * 32767f).roundToInt().coerceIn(-32767, 32767)
                         gpLy = (-ny * 32767f).roundToInt().coerceIn(-32767, 32767)
                         val isRelease = gpLx == 0 && gpLy == 0
-                        pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL else InputPriority.CONTINUOUS)
+                        pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL_RELEASE else InputPriority.CONTINUOUS)
                     },
                 )
 
@@ -1853,7 +1858,7 @@ private fun ImmersiveAndroidStreamScreen(
                             gpRx = (nx * 32767f).roundToInt().coerceIn(-32767, 32767)
                             gpRy = (-ny * 32767f).roundToInt().coerceIn(-32767, 32767)
                             val isRelease = gpRx == 0 && gpRy == 0
-                            pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL else InputPriority.CONTINUOUS)
+                            pushGamepadPacket(if (isRelease) InputPriority.ESSENTIAL_RELEASE else InputPriority.CONTINUOUS)
                         },
                     )
                 }
@@ -1874,20 +1879,20 @@ private fun ImmersiveAndroidStreamScreen(
                 ) {
                     val btnSz = 46.dp * buttonScale
                     OverlayButton("Y", Alignment.TopCenter, btnSz, overlayAlpha) {
-                        gpButtons = gpButtons or 0x8000; pushGamepadPacket()
-                        scope.launch { delay(80); gpButtons = gpButtons and 0x8000.inv(); pushGamepadPacket() }
+                        gpButtons = gpButtons or 0x8000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x8000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("X", Alignment.CenterStart, btnSz, overlayAlpha) {
-                        gpButtons = gpButtons or 0x4000; pushGamepadPacket()
-                        scope.launch { delay(80); gpButtons = gpButtons and 0x4000.inv(); pushGamepadPacket() }
+                        gpButtons = gpButtons or 0x4000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x4000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("B", Alignment.CenterEnd, btnSz, overlayAlpha) {
-                        gpButtons = gpButtons or 0x2000; pushGamepadPacket()
-                        scope.launch { delay(80); gpButtons = gpButtons and 0x2000.inv(); pushGamepadPacket() }
+                        gpButtons = gpButtons or 0x2000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x2000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                     OverlayButton("A", Alignment.BottomCenter, btnSz, overlayAlpha) {
-                        gpButtons = gpButtons or 0x1000; pushGamepadPacket()
-                        scope.launch { delay(80); gpButtons = gpButtons and 0x1000.inv(); pushGamepadPacket() }
+                        gpButtons = gpButtons or 0x1000; pushGamepadPacket(InputPriority.ESSENTIAL)
+                        scope.launch { delay(80); gpButtons = gpButtons and 0x1000.inv(); pushGamepadPacket(InputPriority.ESSENTIAL_RELEASE) }
                     }
                 }
             }
