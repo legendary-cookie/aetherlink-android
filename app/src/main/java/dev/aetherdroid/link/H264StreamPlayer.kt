@@ -157,15 +157,9 @@ class H264StreamPlayer(
             fun flushNal(nal: ByteArray) {
                 if (nal.size < 5) return
                 val nalType = nal[4].toInt() and 0x1F
-                if (awaitingIdr) {
-                    if (nalType == 5) {
-                        // Only an actual IDR slice satisfies IDR recovery (P2-10).
-                        awaitingIdr = false
-                    } else if (nalType != 7 && nalType != 8) {
-                        droppedFrames++
-                        return
-                    }
-                    // SPS (7) and PPS (8) pass through as codec config while keeping awaitingIdr = true!
+                if (awaitingIdr && nalType != 5 && nalType != 7 && nalType != 8) {
+                    droppedFrames++
+                    return
                 }
                 val flags = if (nalType == 7 || nalType == 8) MediaCodec.BUFFER_FLAG_CODEC_CONFIG else 0
                 val tSubmit = System.nanoTime()
@@ -177,6 +171,11 @@ class H264StreamPlayer(
                         ib?.clear()
                         ib?.put(nal)
                         dec.queueInputBuffer(inIdx, 0, nal.size, System.nanoTime() / 1000L, flags)
+                        // P2-10: Clear awaitingIdr ONLY AFTER an actual IDR slice (type 5) is
+                        // successfully queued into MediaCodec (SPS/PPS keep awaitingIdr = true).
+                        if (awaitingIdr && nalType == 5) {
+                            awaitingIdr = false
+                        }
                     } else {
                         droppedFrames++
                     }
@@ -311,7 +310,8 @@ class H264StreamPlayer(
                     }
                     if (nalBuf.size() > maxNalBytes) {
                         nalBuf.reset()
-                        zeroCount = 0
+                        // P2-10: Preserve trailing `zeroCount` across the overflow transition so
+                        // a 00 00 01 start code spanning the exact overflow byte is never missed!
                         discardingOversizedNal = true
                         awaitingIdr = true
                         droppedFrames++
