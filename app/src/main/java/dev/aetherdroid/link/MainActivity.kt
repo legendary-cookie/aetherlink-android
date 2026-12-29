@@ -17,7 +17,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -311,9 +314,53 @@ private fun AetherLinkRoot(
     var previewRefresh by remember { mutableStateOf(PreviewRefresh.Fast5s) }
     var recentSessions by remember { mutableStateOf<List<String>>(emptyList()) }
     var discoveredHosts by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
-    var isScanningLan by remember { mutableStateOf(false) }
-
     val scope = rememberCoroutineScope()
+    var isScanningLan by remember { mutableStateOf(false) }
+    val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@rememberLauncherForActivityResult
+        val parsed = PairingUri.parse(raw)
+        if (parsed == null) {
+            statusNote = "Invalid AetherLink QR code."
+        } else {
+            hostName = parsed.hostName
+            val newUrl = "https://${parsed.host}:${parsed.tlsPort}"
+            hostUrl = newUrl
+            pairingCode = parsed.code
+            certPin = parsed.certSha256
+            onSaveCertPin(parsed.certSha256)
+            scope.launch {
+                val c = AetherLinkClient(newUrl, "", parsed.certSha256)
+                runCatching { c.completePairing(parsed.code, Build.MODEL) }
+                    .onSuccess {
+                        token = it.sessionToken
+                        hostOnline = true
+                        savedHosts = SavedHostsStore.saveAndSelect(
+                            ctx,
+                            SavedHost(
+                                hostName = parsed.hostName,
+                                hostUrl = newUrl,
+                                sessionToken = it.sessionToken,
+                                certPin = parsed.certSha256,
+                                lastConnectedMs = System.currentTimeMillis(),
+                            ),
+                        )
+                        statusNote = "Paired with ${parsed.hostName} as ${it.role}"
+                        tab = 0
+                    }
+                    .onFailure { statusNote = "Pairing failed: ${it.message}" }
+            }
+        }
+    }
+    val launchQrScanner = {
+        val opts = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("Scan AetherDroid Desktop QR code")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        qrLauncher.launch(opts)
+    }
+
     val effectiveCertPin = certPin.trim().ifBlank { null }
     val client = remember(hostUrl, token, effectiveCertPin) {
         AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), effectiveCertPin)
@@ -746,6 +793,7 @@ internal fun CompactHomeTab(
     onStream: (RemoteInstance) -> Unit,
     onOpenDesktop: () -> Unit,
     onStartStop: (RemoteInstance, Boolean) -> Unit,
+    onScanQr: () -> Unit = {},
     discoveredHosts: List<DiscoveredHost> = emptyList(),
     isScanningLan: Boolean = false,
     savedHosts: List<SavedHost> = emptyList(),
@@ -963,14 +1011,16 @@ internal fun CompactHomeTab(
                             if (!hostOnline) {
                                 Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                     Button(
+                                        onClick = onScanQr,
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                    ) { Text("Scan QR", fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
+                                    Button(
                                         onClick = onScanLan,
                                         enabled = !isScanningLan,
                                         shape = RoundedCornerShape(8.dp),
-                                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                                    ) { Text(if (isScanningLan) "Scanning…" else "Scan LAN", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp) }
-                                    TextButton(onClick = onPair) {
-                                        Text("Manual", color = p.muted, fontSize = 12.5.sp)
-                                    }
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.bg, contentColor = p.text),
+                                    ) { Text(if (isScanningLan) "Scanning…" else "Scan LAN", fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
                                 }
                             }
                         }
