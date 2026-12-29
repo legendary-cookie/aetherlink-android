@@ -3,7 +3,9 @@ package dev.aetherdroid.link
 import org.json.JSONObject
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
+import java.net.NetworkInterface
 
 data class DiscoveredHost(
     val ip: String,
@@ -17,15 +19,16 @@ data class DiscoveredHost(
 object LanDiscovery {
     const val DISCOVERY_PORT = 47295
     private val MAGIC = "AETHERLINK_DISCOVER_V1".toByteArray(Charsets.US_ASCII)
+    private val HEX64 = Regex("^[0-9a-f]{64}$")
 
     fun parseBeacon(ip: String, jsonText: String): DiscoveredHost? = runCatching {
         val obj = JSONObject(jsonText)
-        val hostName = obj.optString("host_name", "").trim()
+        val hostName = obj.optString("host_name", "").filter { !it.isISOControl() }.trim().take(64)
         val tlsPort = obj.optInt("tls_port", 0)
         val certSha256 = obj.optString("cert_sha256", "").trim().lowercase()
-        val version = obj.optString("version", "")
-        val instanceCount = obj.optInt("instance_count", 0)
-        if (hostName.isEmpty() || tlsPort !in 1..65535 || certSha256.length != 64) {
+        val version = obj.optString("version", "").filter { !it.isISOControl() }.take(32)
+        val instanceCount = obj.optInt("instance_count", 0).coerceAtLeast(0)
+        if (hostName.isEmpty() || tlsPort !in 1..65535 || !HEX64.matches(certSha256)) {
             return@runCatching null
         }
         DiscoveredHost(
@@ -38,19 +41,36 @@ object LanDiscovery {
         )
     }.getOrNull()
 
+    private fun broadcastTargets(): List<InetAddress> {
+        val targets = linkedSetOf<InetAddress>()
+        runCatching { targets.add(InetAddress.getByName("255.255.255.255")) }
+        runCatching {
+            val ifaces = NetworkInterface.getNetworkInterfaces() ?: return@runCatching
+            while (ifaces.hasMoreElements()) {
+                val iface = ifaces.nextElement()
+                if (!iface.isUp || iface.isLoopback) continue
+                for (addr in iface.interfaceAddresses) {
+                    val bcast = addr.broadcast
+                    if (bcast is Inet4Address) {
+                        targets.add(bcast)
+                    }
+                }
+            }
+        }
+        return targets.toList()
+    }
+
     fun discoverHosts(timeoutMs: Int = 1200): List<DiscoveredHost> {
         val found = linkedMapOf<String, DiscoveredHost>()
         runCatching {
             DatagramSocket().use { socket ->
                 socket.broadcast = true
                 socket.soTimeout = timeoutMs.coerceIn(250, 3000)
-                val probe = DatagramPacket(
-                    MAGIC,
-                    MAGIC.size,
-                    InetAddress.getByName("255.255.255.255"),
-                    DISCOVERY_PORT,
-                )
-                socket.send(probe)
+                for (target in broadcastTargets()) {
+                    runCatching {
+                        socket.send(DatagramPacket(MAGIC, MAGIC.size, target, DISCOVERY_PORT))
+                    }
+                }
                 val buf = ByteArray(1024)
                 val deadline = System.currentTimeMillis() + timeoutMs
                 while (System.currentTimeMillis() < deadline) {

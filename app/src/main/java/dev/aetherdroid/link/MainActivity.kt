@@ -316,6 +316,7 @@ private fun AetherLinkRoot(
     var discoveredHosts by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
     val scope = rememberCoroutineScope()
     var isScanningLan by remember { mutableStateOf(false) }
+    var authExpired by remember { mutableStateOf(false) }
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@rememberLauncherForActivityResult
         val parsed = PairingUri.parse(raw)
@@ -351,7 +352,7 @@ private fun AetherLinkRoot(
             }
         }
     }
-    val launchQrScanner = {
+    val startQrScan = {
         val opts = ScanOptions().apply {
             setDesiredBarcodeFormats(ScanOptions.QR_CODE)
             setPrompt("Scan AetherDroid Desktop QR code")
@@ -359,6 +360,26 @@ private fun AetherLinkRoot(
             setOrientationLocked(false)
         }
         qrLauncher.launch(opts)
+    }
+    val cameraPermLauncher = rememberLauncherForActivityResult(
+        androidx.activity.result.contract.ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            startQrScan()
+        } else {
+            statusNote = "Camera permission denied. Enable Camera in Settings or use Scan LAN / Manual."
+        }
+    }
+    val launchQrScanner = {
+        val granted = androidx.core.content.ContextCompat.checkSelfPermission(
+            ctx,
+            android.Manifest.permission.CAMERA,
+        ) == android.content.pm.PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            startQrScan()
+        } else {
+            cameraPermLauncher.launch(android.Manifest.permission.CAMERA)
+        }
     }
 
     val effectiveCertPin = certPin.trim().ifBlank { null }
@@ -390,13 +411,28 @@ private fun AetherLinkRoot(
     // Host state + instance list poller
     LaunchedEffect(token, hostUrl, effectiveCertPin) {
         if (token.isBlank()) return@LaunchedEffect
+        authExpired = false
         val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), effectiveCertPin)
         while (true) {
+            var unauthorized = false
             runCatching { c.ping() }.onSuccess { ping ->
                 networkRttMs = ping.rttMs
                 hwEncoder = ping.hwEncoder
                 hostOnline = true
-            }.onFailure { hostOnline = false }
+                authExpired = false
+            }.onFailure { err ->
+                hostOnline = false
+                if (err.message?.contains("401") == true || err.message?.contains("Unauthorized", ignoreCase = true) == true) {
+                    unauthorized = true
+                } else {
+                    statusNote = "Reconnecting to $hostName…"
+                }
+            }
+            if (unauthorized) {
+                authExpired = true
+                statusNote = "Session expired or revoked — tap Pair to reconnect."
+                break
+            }
 
             runCatching { c.listInstances() }.onSuccess { list ->
                 instances = list
@@ -406,7 +442,14 @@ private fun AetherLinkRoot(
                 if (autoStream && activeInstance == null && !activeDesktop && running.isNotEmpty()) {
                     activeInstance = running.first()
                 }
+            }.onFailure { err ->
+                if (err.message?.contains("401") == true) {
+                    authExpired = true
+                    hostOnline = false
+                    statusNote = "Session expired or revoked — tap Pair to reconnect."
+                }
             }
+            if (authExpired) break
             if (monitors.isEmpty()) {
                 runCatching { c.listMonitors() }.onSuccess { monitors = it }
             }
@@ -476,6 +519,7 @@ private fun AetherLinkRoot(
                                 hostOnline = hostOnline,
                                 networkRttMs = networkRttMs,
                                 hwEncoder = hwEncoder,
+                                statusNote = statusNote,
                                 instances = instances,
                                 thumbnails = thumbnails,
                                 isLight = isLight,
@@ -484,6 +528,7 @@ private fun AetherLinkRoot(
                                 onPair = { tab = 3 },
                                 onStream = { activeInstance = it },
                                 onOpenDesktop = { activeDesktop = true },
+                                onScanQr = launchQrScanner,
                                 discoveredHosts = discoveredHosts,
                                 isScanningLan = isScanningLan,
                                 savedHosts = savedHosts,
@@ -800,6 +845,7 @@ internal fun CompactHomeTab(
     onScanLan: () -> Unit = {},
     onSelectDiscoveredHost: (DiscoveredHost) -> Unit = {},
     onSelectSavedHost: (SavedHost) -> Unit = {},
+    statusNote: String = "",
 ) {
     val p = LocalAetherPalette.current
     val runningList = instances.filter { it.state == "running" || it.state == "afk_headless" }
@@ -1013,16 +1059,25 @@ internal fun CompactHomeTab(
                                     Button(
                                         onClick = onScanQr,
                                         shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
                                     ) { Text("Scan QR", fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
                                     Button(
                                         onClick = onScanLan,
                                         enabled = !isScanningLan,
                                         shape = RoundedCornerShape(8.dp),
+                                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
                                         colors = ButtonDefaults.buttonColors(containerColor = p.bg, contentColor = p.text),
                                     ) { Text(if (isScanningLan) "Scanning…" else "Scan LAN", fontWeight = FontWeight.SemiBold, fontSize = 12.sp) }
+                                    TextButton(
+                                        onClick = onPair,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 6.dp),
+                                    ) { Text("Manual", color = p.muted, fontSize = 12.sp) }
                                 }
                             }
+                        }
+                        if (!hostOnline && statusNote.isNotBlank() && statusNote != "Pair with AetherDroid Desktop to start streaming.") {
+                            Text(statusNote, color = p.warn, fontSize = 11.5.sp)
                         }
                         if (!hostOnline && discoveredHosts.isNotEmpty()) {
                             Text("Nearby PCs", color = p.muted, fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)

@@ -1,8 +1,16 @@
 package dev.aetherdroid.link
 
 import android.content.Context
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
+import android.util.Base64
 import org.json.JSONArray
 import org.json.JSONObject
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 
 data class SavedHost(
     val hostName: String,
@@ -12,10 +20,67 @@ data class SavedHost(
     val lastConnectedMs: Long,
 )
 
+interface HostCipher {
+    fun encrypt(plaintext: String): String
+    fun decrypt(encoded: String): String?
+}
+
+object AndroidKeystoreHostCipher : HostCipher {
+    private const val KEYSTORE_PROVIDER = "AndroidKeyStore"
+    private const val KEY_ALIAS = "aetherlink_saved_hosts_v1"
+    private const val TRANSFORMATION = "AES/GCM/NoPadding"
+    private const val PREFIX = "enc_v1:"
+    private const val TAG_BITS = 128
+
+    private fun getOrCreateKey(): SecretKey {
+        val ks = KeyStore.getInstance(KEYSTORE_PROVIDER).apply { load(null) }
+        val existing = ks.getKey(KEY_ALIAS, null) as? SecretKey
+        if (existing != null) return existing
+        val gen = KeyGenerator.getInstance(KeyProperties.KEY_ALGORITHM_AES, KEYSTORE_PROVIDER)
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEY_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT,
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build(),
+        )
+        return gen.generateKey()
+    }
+
+    override fun encrypt(plaintext: String): String {
+        val cipher = Cipher.getInstance(TRANSFORMATION)
+        cipher.init(Cipher.ENCRYPT_MODE, getOrCreateKey())
+        val iv = cipher.iv
+        val ct = cipher.doFinal(plaintext.toByteArray(Charsets.UTF_8))
+        val ivB64 = Base64.encodeToString(iv, Base64.NO_WRAP)
+        val ctB64 = Base64.encodeToString(ct, Base64.NO_WRAP)
+        return "$PREFIX$ivB64:$ctB64"
+    }
+
+    override fun decrypt(encoded: String): String? {
+        if (!encoded.startsWith(PREFIX)) return null
+        val parts = encoded.removePrefix(PREFIX).split(':', limit = 2)
+        if (parts.size != 2) return null
+        return runCatching {
+            val iv = Base64.decode(parts[0], Base64.NO_WRAP)
+            val ct = Base64.decode(parts[1], Base64.NO_WRAP)
+            val cipher = Cipher.getInstance(TRANSFORMATION)
+            cipher.init(Cipher.DECRYPT_MODE, getOrCreateKey(), GCMParameterSpec(TAG_BITS, iv))
+            String(cipher.doFinal(ct), Charsets.UTF_8)
+        }.getOrNull()
+    }
+}
+
 object SavedHostsStore {
     private const val PREFS_NAME = "aetherlink_saved_hosts"
     private const val KEY_HOSTS_JSON = "hosts_json"
     private const val KEY_ACTIVE_URL = "active_url"
+
+    @Volatile
+    internal var cipher: HostCipher = AndroidKeystoreHostCipher
 
     fun parseJson(raw: String?): List<SavedHost> {
         if (raw.isNullOrBlank()) return emptyList()
@@ -70,23 +135,39 @@ object SavedHostsStore {
         return existing.filterNot { it.hostUrl.trimEnd('/') == normalized }
     }
 
-    fun loadAll(ctx: Context): List<SavedHost> {
+    private fun readHosts(ctx: Context): List<SavedHost> {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        return parseJson(prefs.getString(KEY_HOSTS_JSON, null))
+        val raw = prefs.getString(KEY_HOSTS_JSON, null) ?: return emptyList()
+        if (raw.startsWith("enc_v1:")) {
+            val decrypted = cipher.decrypt(raw) ?: return emptyList()
+            return parseJson(decrypted)
+        }
+        // Migrate legacy plaintext storage to Android Keystore AES-256-GCM on first read.
+        val legacy = parseJson(raw)
+        if (legacy.isNotEmpty()) {
+            runCatching { cipher.encrypt(toJson(legacy)) }.getOrNull()?.let { enc ->
+                prefs.edit().putString(KEY_HOSTS_JSON, enc).apply()
+            }
+        }
+        return legacy
     }
+
+    fun loadAll(ctx: Context): List<SavedHost> = readHosts(ctx)
 
     fun loadLastActive(ctx: Context): SavedHost? {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val all = parseJson(prefs.getString(KEY_HOSTS_JSON, null))
+        val all = readHosts(ctx)
         val activeUrl = prefs.getString(KEY_ACTIVE_URL, null)?.trimEnd('/')
         return all.firstOrNull { it.hostUrl.trimEnd('/') == activeUrl } ?: all.firstOrNull()
     }
 
     fun saveAndSelect(ctx: Context, host: SavedHost): List<SavedHost> {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = upsertHost(parseJson(prefs.getString(KEY_HOSTS_JSON, null)), host)
+        val updated = upsertHost(readHosts(ctx), host)
+        // Fail closed: never persist plaintext session tokens if Keystore encryption fails.
+        val encrypted = cipher.encrypt(toJson(updated))
         prefs.edit()
-            .putString(KEY_HOSTS_JSON, toJson(updated))
+            .putString(KEY_HOSTS_JSON, encrypted)
             .putString(KEY_ACTIVE_URL, host.hostUrl.trimEnd('/'))
             .apply()
         return updated
@@ -94,8 +175,9 @@ object SavedHostsStore {
 
     fun deleteHost(ctx: Context, hostUrl: String): List<SavedHost> {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = removeHost(parseJson(prefs.getString(KEY_HOSTS_JSON, null)), hostUrl)
-        val ed = prefs.edit().putString(KEY_HOSTS_JSON, toJson(updated))
+        val updated = removeHost(readHosts(ctx), hostUrl)
+        val encrypted = cipher.encrypt(toJson(updated))
+        val ed = prefs.edit().putString(KEY_HOSTS_JSON, encrypted)
         if (prefs.getString(KEY_ACTIVE_URL, null)?.trimEnd('/') == hostUrl.trimEnd('/')) {
             ed.remove(KEY_ACTIVE_URL)
         }
