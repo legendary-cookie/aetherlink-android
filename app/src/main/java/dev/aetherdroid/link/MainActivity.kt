@@ -291,10 +291,18 @@ private fun AetherLinkRoot(
     val p = LocalAetherPalette.current
     val ctx = LocalContext.current
     var tab by remember { mutableIntStateOf(initTab) }
-    val initialSaved = remember {
-        if (initToken.isBlank() && initCode.isBlank()) SavedHostsStore.loadLastActive(ctx) else null
+    val initialLoad = remember { SavedHostsStore.loadResult(ctx) }
+    var storeCorruptError by remember {
+        mutableStateOf((initialLoad as? SavedHostsLoadResult.DecryptionFailed)?.reason)
     }
-    var savedHosts by remember { mutableStateOf(SavedHostsStore.loadAll(ctx)) }
+    val initialSaved = remember {
+        if (initToken.isBlank() && initCode.isBlank()) {
+            (initialLoad as? SavedHostsLoadResult.Ok)?.hosts?.firstOrNull()
+        } else null
+    }
+    var savedHosts by remember {
+        mutableStateOf((initialLoad as? SavedHostsLoadResult.Ok)?.hosts ?: emptyList())
+    }
     var hostName by remember { mutableStateOf(initialSaved?.hostName ?: "Gaming PC") }
     var hostUrl by remember { mutableStateOf(initialSaved?.hostUrl ?: initHost) }
     var pairingCode by remember { mutableStateOf(initCode) }
@@ -304,6 +312,18 @@ private fun AetherLinkRoot(
     var networkRttMs by remember { mutableLongStateOf(0L) }
     var hwEncoder by remember { mutableStateOf("auto") }
     var statusNote by remember { mutableStateOf("Pair with AetherDroid Desktop to start streaming.") }
+
+    fun saveHostSafely(host: SavedHost) {
+        runCatching { SavedHostsStore.saveAndSelect(ctx, host) }
+            .onSuccess {
+                savedHosts = it
+                storeCorruptError = null
+            }
+            .onFailure { err ->
+                storeCorruptError = err.message ?: "Saved hosts encrypted store cannot be decrypted."
+                statusNote = "Connected, but saved-host storage needs reset before saving."
+            }
+    }
 
     var instances by remember { mutableStateOf<List<RemoteInstance>>(emptyList()) }
     var thumbnails by remember { mutableStateOf<Map<String, Bitmap>>(emptyMap()) }
@@ -335,8 +355,7 @@ private fun AetherLinkRoot(
                     .onSuccess {
                         token = it.sessionToken
                         hostOnline = true
-                        savedHosts = SavedHostsStore.saveAndSelect(
-                            ctx,
+                        saveHostSafely(
                             SavedHost(
                                 hostName = parsed.hostName,
                                 hostUrl = newUrl,
@@ -402,8 +421,7 @@ private fun AetherLinkRoot(
                 .onSuccess {
                     token = it.sessionToken
                     hostOnline = true
-                    savedHosts = SavedHostsStore.saveAndSelect(
-                        ctx,
+                    saveHostSafely(
                         SavedHost(
                             hostName = hostName,
                             hostUrl = hostUrl,
@@ -522,7 +540,37 @@ private fun AetherLinkRoot(
                     containerColor = p.bg,
                     bottomBar = { AetherBottomNav(selected = tab, onSelect = { tab = it }) },
                 ) { pad ->
-                    Box(modifier = Modifier.fillMaxSize().padding(pad)) {
+                    Column(modifier = Modifier.fillMaxSize().padding(pad)) {
+                        storeCorruptError?.let { errMsg ->
+                            Surface(
+                                color = Color(0xFFB71C1C),
+                                modifier = Modifier.fillMaxWidth(),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                ) {
+                                    Text(
+                                        text = errMsg,
+                                        color = Color.White,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        modifier = Modifier.weight(1f).padding(end = 8.dp),
+                                    )
+                                    TextButton(
+                                        onClick = {
+                                            SavedHostsStore.resetCorruptStore(ctx)
+                                            savedHosts = emptyList()
+                                            storeCorruptError = null
+                                            statusNote = "Saved host store reset. You can now pair and save PCs."
+                                        },
+                                    ) {
+                                        Text("Reset Corrupt Store", color = Color.White)
+                                    }
+                                }
+                            }
+                        }
+                        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                         when (tab) {
                             0 -> CompactHomeTab(
                                 hostName = hostName,
@@ -576,8 +624,7 @@ private fun AetherLinkRoot(
                                     token = h.sessionToken
                                     certPin = h.certPin
                                     onSaveCertPin(h.certPin)
-                                    savedHosts = SavedHostsStore.saveAndSelect(
-                                        ctx,
+                                    saveHostSafely(
                                         h.copy(lastConnectedMs = System.currentTimeMillis()),
                                     )
                                     statusNote = "Connecting to ${h.hostName}..."
@@ -644,8 +691,7 @@ private fun AetherLinkRoot(
                                             .onSuccess {
                                                 token = it.sessionToken
                                                 hostOnline = true
-                                                savedHosts = SavedHostsStore.saveAndSelect(
-                                                    ctx,
+                                                saveHostSafely(
                                                     SavedHost(
                                                         hostName = hostName,
                                                         hostUrl = hostUrl,
@@ -707,8 +753,7 @@ private fun AetherLinkRoot(
                                             .onSuccess {
                                                 token = it.sessionToken
                                                 hostOnline = true
-                                                savedHosts = SavedHostsStore.saveAndSelect(
-                                                    ctx,
+                                                saveHostSafely(
                                                     SavedHost(
                                                         hostName = payload.hostName,
                                                         hostUrl = newUrl,
@@ -730,8 +775,7 @@ private fun AetherLinkRoot(
                                     token = h.sessionToken
                                     certPin = h.certPin
                                     onSaveCertPin(h.certPin)
-                                    savedHosts = SavedHostsStore.saveAndSelect(
-                                        ctx,
+                                    saveHostSafely(
                                         h.copy(lastConnectedMs = System.currentTimeMillis()),
                                     )
                                     statusNote = "Switched to ${h.hostName}"
@@ -742,6 +786,7 @@ private fun AetherLinkRoot(
                                     statusNote = "Removed ${h.hostName}"
                                 },
                             )
+                        }
                         }
                     }
                 }
