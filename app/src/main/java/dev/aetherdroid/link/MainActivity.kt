@@ -402,6 +402,16 @@ private fun AetherLinkRoot(
                 .onSuccess {
                     token = it.sessionToken
                     hostOnline = true
+                    savedHosts = SavedHostsStore.saveAndSelect(
+                        ctx,
+                        SavedHost(
+                            hostName = hostName,
+                            hostUrl = hostUrl,
+                            sessionToken = it.sessionToken,
+                            certPin = certPin,
+                            lastConnectedMs = System.currentTimeMillis(),
+                        ),
+                    )
                     statusNote = "Paired as ${it.role}"
                 }
                 .onFailure { statusNote = "Pairing failed: ${it.message}" }
