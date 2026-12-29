@@ -286,12 +286,17 @@ private fun AetherLinkRoot(
     onToggleTheme: () -> Unit,
 ) {
     val p = LocalAetherPalette.current
+    val ctx = LocalContext.current
     var tab by remember { mutableIntStateOf(initTab) }
-    var hostName by remember { mutableStateOf("Gaming PC") }
-    var hostUrl by remember { mutableStateOf(initHost) }
+    val initialSaved = remember {
+        if (initToken.isBlank() && initCode.isBlank()) SavedHostsStore.loadLastActive(ctx) else null
+    }
+    var savedHosts by remember { mutableStateOf(SavedHostsStore.loadAll(ctx)) }
+    var hostName by remember { mutableStateOf(initialSaved?.hostName ?: "Gaming PC") }
+    var hostUrl by remember { mutableStateOf(initialSaved?.hostUrl ?: initHost) }
     var pairingCode by remember { mutableStateOf(initCode) }
-    var token by remember { mutableStateOf(initToken) }
-    var certPin by remember { mutableStateOf(initCertPin) }
+    var token by remember { mutableStateOf(initialSaved?.sessionToken ?: initToken) }
+    var certPin by remember { mutableStateOf(initialSaved?.certPin ?: initCertPin) }
     var hostOnline by remember { mutableStateOf(false) }
     var networkRttMs by remember { mutableLongStateOf(0L) }
     var hwEncoder by remember { mutableStateOf("auto") }
@@ -494,6 +499,16 @@ private fun AetherLinkRoot(
                                             .onSuccess {
                                                 token = it.sessionToken
                                                 hostOnline = true
+                                                savedHosts = SavedHostsStore.saveAndSelect(
+                                                    ctx,
+                                                    SavedHost(
+                                                        hostName = hostName,
+                                                        hostUrl = hostUrl,
+                                                        sessionToken = it.sessionToken,
+                                                        certPin = certPin,
+                                                        lastConnectedMs = System.currentTimeMillis(),
+                                                    ),
+                                                )
                                                 statusNote = "Paired as ${it.role}"
                                                 tab = 0
                                             }
@@ -547,11 +562,39 @@ private fun AetherLinkRoot(
                                             .onSuccess {
                                                 token = it.sessionToken
                                                 hostOnline = true
+                                                savedHosts = SavedHostsStore.saveAndSelect(
+                                                    ctx,
+                                                    SavedHost(
+                                                        hostName = payload.hostName,
+                                                        hostUrl = newUrl,
+                                                        sessionToken = it.sessionToken,
+                                                        certPin = payload.certSha256,
+                                                        lastConnectedMs = System.currentTimeMillis(),
+                                                    ),
+                                                )
                                                 statusNote = "Paired with ${payload.hostName} as ${it.role}"
                                                 tab = 0
                                             }
                                             .onFailure { statusNote = "Pairing failed: ${it.message}" }
                                     }
+                                },
+                                savedHosts = savedHosts,
+                                onSelectSavedHost = { h ->
+                                    hostName = h.hostName
+                                    hostUrl = h.hostUrl
+                                    token = h.sessionToken
+                                    certPin = h.certPin
+                                    onSaveCertPin(h.certPin)
+                                    savedHosts = SavedHostsStore.saveAndSelect(
+                                        ctx,
+                                        h.copy(lastConnectedMs = System.currentTimeMillis()),
+                                    )
+                                    statusNote = "Switched to ${h.hostName}"
+                                    tab = 0
+                                },
+                                onDeleteSavedHost = { h ->
+                                    savedHosts = SavedHostsStore.deleteHost(ctx, h.hostUrl)
+                                    statusNote = "Removed ${h.hostName}"
                                 },
                             )
                         }
@@ -1325,6 +1368,9 @@ internal fun SettingsTab(
     onScanLan: () -> Unit = {},
     onSelectDiscoveredHost: (DiscoveredHost) -> Unit = {},
     onApplyPairingUri: (PairingUriPayload) -> Unit = {},
+    savedHosts: List<SavedHost> = emptyList(),
+    onSelectSavedHost: (SavedHost) -> Unit = {},
+    onDeleteSavedHost: (SavedHost) -> Unit = {},
 ) {
     val p = LocalAetherPalette.current
     var pairUriInput by remember { mutableStateOf("") }
@@ -1336,6 +1382,43 @@ internal fun SettingsTab(
         item {
             Text("Settings & pairing", color = p.text, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(statusNote, color = p.muted, fontSize = 12.5.sp)
+        }
+        if (savedHosts.isNotEmpty()) {
+            item {
+                Surface(
+                    color = p.surface,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        Text("Remembered PCs", color = p.text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                        savedHosts.forEach { h ->
+                            Surface(
+                                color = p.bg,
+                                shape = RoundedCornerShape(8.dp),
+                                modifier = Modifier.fillMaxWidth().clickable { onSelectSavedHost(h) },
+                            ) {
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                    horizontalArrangement = Arrangement.SpaceBetween,
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(h.hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                        Text(h.hostUrl, color = p.muted, fontSize = 11.5.sp)
+                                    }
+                                    TextButton(onClick = { onDeleteSavedHost(h) }) {
+                                        Text("Forget", color = p.muted, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
         item {
             Surface(
