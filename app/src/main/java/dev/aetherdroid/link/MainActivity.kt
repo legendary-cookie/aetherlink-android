@@ -13,6 +13,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.activity.ComponentActivity
 import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
@@ -303,6 +305,8 @@ private fun AetherLinkRoot(
     var showBatchSheet by remember { mutableStateOf(false) }
     var previewRefresh by remember { mutableStateOf(PreviewRefresh.Fast5s) }
     var recentSessions by remember { mutableStateOf<List<String>>(emptyList()) }
+    var discoveredHosts by remember { mutableStateOf<List<DiscoveredHost>>(emptyList()) }
+    var isScanningLan by remember { mutableStateOf(false) }
 
     val scope = rememberCoroutineScope()
     val effectiveCertPin = certPin.trim().ifBlank { null }
@@ -500,6 +504,54 @@ private fun AetherLinkRoot(
                                 onCertPinChange = { newPin ->
                                     certPin = newPin
                                     onSaveCertPin(newPin)
+                                },
+                                discoveredHosts = discoveredHosts,
+                                isScanningLan = isScanningLan,
+                                onScanLan = {
+                                    if (!isScanningLan) {
+                                        isScanningLan = true
+                                        statusNote = "Scanning local network for AetherDroid PCs..."
+                                        scope.launch {
+                                            val found = withContext(Dispatchers.IO) {
+                                                LanDiscovery.discoverHosts(1200)
+                                            }
+                                            discoveredHosts = found
+                                            isScanningLan = false
+                                            statusNote = if (found.isEmpty()) {
+                                                "No AetherDroid PCs found on LAN."
+                                            } else {
+                                                "Found ${found.size} PC(s) on LAN."
+                                            }
+                                        }
+                                    }
+                                },
+                                onSelectDiscoveredHost = { h ->
+                                    hostName = h.hostName
+                                    hostUrl = "https://${h.ip}:${h.tlsPort}"
+                                    certPin = h.certSha256
+                                    onSaveCertPin(h.certSha256)
+                                    token = ""
+                                    hostOnline = false
+                                    statusNote = "Selected ${h.hostName} (${h.ip}). Enter 6-digit code to pair."
+                                },
+                                onApplyPairingUri = { payload ->
+                                    hostName = payload.hostName
+                                    val newUrl = "https://${payload.host}:${payload.tlsPort}"
+                                    hostUrl = newUrl
+                                    pairingCode = payload.code
+                                    certPin = payload.certSha256
+                                    onSaveCertPin(payload.certSha256)
+                                    scope.launch {
+                                        val c = AetherLinkClient(newUrl, "", payload.certSha256)
+                                        runCatching { c.completePairing(payload.code, Build.MODEL) }
+                                            .onSuccess {
+                                                token = it.sessionToken
+                                                hostOnline = true
+                                                statusNote = "Paired with ${payload.hostName} as ${it.role}"
+                                                tab = 0
+                                            }
+                                            .onFailure { statusNote = "Pairing failed: ${it.message}" }
+                                    }
                                 },
                             )
                         }
@@ -1268,8 +1320,14 @@ internal fun SettingsTab(
     onPair: () -> Unit,
     certPin: String = "",
     onCertPinChange: (String) -> Unit = {},
+    discoveredHosts: List<DiscoveredHost> = emptyList(),
+    isScanningLan: Boolean = false,
+    onScanLan: () -> Unit = {},
+    onSelectDiscoveredHost: (DiscoveredHost) -> Unit = {},
+    onApplyPairingUri: (PairingUriPayload) -> Unit = {},
 ) {
     val p = LocalAetherPalette.current
+    var pairUriInput by remember { mutableStateOf("") }
     LazyColumn(
         modifier = Modifier.fillMaxSize().statusBarsPadding().padding(horizontal = 14.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
@@ -1278,6 +1336,70 @@ internal fun SettingsTab(
         item {
             Text("Settings & pairing", color = p.text, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(statusNote, color = p.muted, fontSize = 12.5.sp)
+        }
+        item {
+            Surface(
+                color = p.surface,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("LAN discovery", color = p.text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                            Text("Find AetherDroid PCs on local Wi-Fi", color = p.muted, fontSize = 12.sp)
+                        }
+                        Button(
+                            onClick = onScanLan,
+                            enabled = !isScanningLan,
+                            shape = RoundedCornerShape(8.dp),
+                            colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                        ) {
+                            Text(if (isScanningLan) "Scanning..." else "Scan LAN", fontSize = 12.5.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    discoveredHosts.forEach { h ->
+                        Surface(
+                            color = p.bg,
+                            shape = RoundedCornerShape(8.dp),
+                            modifier = Modifier.fillMaxWidth().clickable { onSelectDiscoveredHost(h) },
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically,
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(h.hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                    Text("${h.ip}:${h.tlsPort} · ${h.instanceCount} instances", color = p.muted, fontSize = 11.5.sp)
+                                }
+                                Text("Select", color = p.accent, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                            }
+                        }
+                    }
+                    OutlinedTextField(
+                        value = pairUriInput,
+                        onValueChange = { raw ->
+                            pairUriInput = raw
+                            PairingUri.parse(raw)?.let { parsed ->
+                                pairUriInput = ""
+                                onApplyPairingUri(parsed)
+                            }
+                        },
+                        label = { Text("Quick pair URI (aetherlink://pair?...)") },
+                        shape = RoundedCornerShape(8.dp),
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
+            }
         }
         item {
             Surface(
