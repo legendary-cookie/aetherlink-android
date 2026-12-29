@@ -74,6 +74,13 @@ object AndroidKeystoreHostCipher : HostCipher {
     }
 }
 
+class SavedHostsDecryptionException(message: String) : RuntimeException(message)
+
+sealed class SavedHostsLoadResult {
+    data class Ok(val hosts: List<SavedHost>) : SavedHostsLoadResult()
+    data class DecryptionFailed(val reason: String) : SavedHostsLoadResult()
+}
+
 object SavedHostsStore {
     private const val PREFS_NAME = "aetherlink_saved_hosts"
     private const val KEY_HOSTS_JSON = "hosts_json"
@@ -135,21 +142,43 @@ object SavedHostsStore {
         return existing.filterNot { it.hostUrl.trimEnd('/') == normalized }
     }
 
-    private fun readHosts(ctx: Context): List<SavedHost> {
+    fun loadResult(ctx: Context): SavedHostsLoadResult {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val raw = prefs.getString(KEY_HOSTS_JSON, null) ?: return emptyList()
+        val raw = prefs.getString(KEY_HOSTS_JSON, null) ?: return SavedHostsLoadResult.Ok(emptyList())
         if (raw.startsWith("enc_v1:")) {
-            val decrypted = cipher.decrypt(raw) ?: return emptyList()
-            return parseJson(decrypted)
+            val decrypted = cipher.decrypt(raw)
+                ?: return SavedHostsLoadResult.DecryptionFailed(
+                    "Unable to decrypt saved hosts; Keystore key may have been invalidated.",
+                )
+            return SavedHostsLoadResult.Ok(parseJson(decrypted))
         }
-        // Migrate legacy plaintext storage to Android Keystore AES-256-GCM on first read.
         val legacy = parseJson(raw)
         if (legacy.isNotEmpty()) {
             runCatching { cipher.encrypt(toJson(legacy)) }.getOrNull()?.let { enc ->
                 prefs.edit().putString(KEY_HOSTS_JSON, enc).apply()
             }
         }
-        return legacy
+        return SavedHostsLoadResult.Ok(legacy)
+    }
+
+    private fun readHosts(ctx: Context, throwOnDecryptFailure: Boolean = false): List<SavedHost> {
+        return when (val res = loadResult(ctx)) {
+            is SavedHostsLoadResult.Ok -> res.hosts
+            is SavedHostsLoadResult.DecryptionFailed -> {
+                if (throwOnDecryptFailure) {
+                    throw SavedHostsDecryptionException(res.reason)
+                }
+                emptyList()
+            }
+        }
+    }
+
+    fun resetCorruptStore(ctx: Context) {
+        ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .remove(KEY_HOSTS_JSON)
+            .remove(KEY_ACTIVE_URL)
+            .apply()
     }
 
     fun loadAll(ctx: Context): List<SavedHost> = readHosts(ctx)
@@ -163,7 +192,7 @@ object SavedHostsStore {
 
     fun saveAndSelect(ctx: Context, host: SavedHost): List<SavedHost> {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = upsertHost(readHosts(ctx), host)
+        val updated = upsertHost(readHosts(ctx, throwOnDecryptFailure = true), host)
         // Fail closed: never persist plaintext session tokens if Keystore encryption fails.
         val encrypted = cipher.encrypt(toJson(updated))
         prefs.edit()
@@ -175,7 +204,7 @@ object SavedHostsStore {
 
     fun deleteHost(ctx: Context, hostUrl: String): List<SavedHost> {
         val prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        val updated = removeHost(readHosts(ctx), hostUrl)
+        val updated = removeHost(readHosts(ctx, throwOnDecryptFailure = true), hostUrl)
         val encrypted = cipher.encrypt(toJson(updated))
         val ed = prefs.edit().putString(KEY_HOSTS_JSON, encrypted)
         if (prefs.getString(KEY_ACTIVE_URL, null)?.trimEnd('/') == hostUrl.trimEnd('/')) {

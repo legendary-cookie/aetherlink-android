@@ -78,4 +78,24 @@ class SavedHostsStoreTest {
         SavedHostsStore.deleteHost(ctx, host.hostUrl)
         assertNull(SavedHostsStore.loadLastActive(ctx))
     }
+
+    @Test
+    fun corruptEncryptedStoreIsNeverSilentlyOverwritten() {
+        val ctx = RuntimeEnvironment.getApplication()
+        val prefs = ctx.getSharedPreferences("aetherlink_saved_hosts", Context.MODE_PRIVATE)
+        prefs.edit().putString("hosts_json", "enc_v1:badiv:badcipher").apply()
+
+        assertTrue(SavedHostsStore.loadResult(ctx) is SavedHostsLoadResult.DecryptionFailed)
+        var threw = false
+        try {
+            SavedHostsStore.saveAndSelect(
+                ctx,
+                SavedHost("PC", "https://192.168.88.4:47299", "tok", "a".repeat(64), 1L),
+            )
+        } catch (_: SavedHostsDecryptionException) {
+            threw = true
+        }
+        assertTrue(threw)
+        assertEquals("enc_v1:badiv:badcipher", prefs.getString("hosts_json", null))
+    }
 }
