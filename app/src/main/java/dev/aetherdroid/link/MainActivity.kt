@@ -437,6 +437,49 @@ private fun AetherLinkRoot(
                                 onPair = { tab = 3 },
                                 onStream = { activeInstance = it },
                                 onOpenDesktop = { activeDesktop = true },
+                                discoveredHosts = discoveredHosts,
+                                isScanningLan = isScanningLan,
+                                savedHosts = savedHosts,
+                                onScanLan = {
+                                    if (!isScanningLan) {
+                                        isScanningLan = true
+                                        statusNote = "Scanning local network for AetherDroid PCs..."
+                                        scope.launch {
+                                            val found = withContext(Dispatchers.IO) {
+                                                LanDiscovery.discoverHosts(1200)
+                                            }
+                                            discoveredHosts = found
+                                            isScanningLan = false
+                                            statusNote = if (found.isEmpty()) {
+                                                "No AetherDroid PCs found on LAN."
+                                            } else {
+                                                "Found ${found.size} PC(s) on LAN."
+                                            }
+                                        }
+                                    }
+                                },
+                                onSelectDiscoveredHost = { h ->
+                                    hostName = h.hostName
+                                    hostUrl = "https://${h.ip}:${h.tlsPort}"
+                                    certPin = h.certSha256
+                                    onSaveCertPin(h.certSha256)
+                                    token = ""
+                                    hostOnline = false
+                                    statusNote = "Selected ${h.hostName} (${h.ip}). Enter 6-digit code to pair."
+                                    tab = 3
+                                },
+                                onSelectSavedHost = { h ->
+                                    hostName = h.hostName
+                                    hostUrl = h.hostUrl
+                                    token = h.sessionToken
+                                    certPin = h.certPin
+                                    onSaveCertPin(h.certPin)
+                                    savedHosts = SavedHostsStore.saveAndSelect(
+                                        ctx,
+                                        h.copy(lastConnectedMs = System.currentTimeMillis()),
+                                    )
+                                    statusNote = "Connecting to ${h.hostName}..."
+                                },
                                 onStartStop = { inst, running ->
                                     scope.launch {
                                         runCatching { client.controlInstance(inst.id, if (running) "stop" else "start") }
@@ -703,6 +746,12 @@ internal fun CompactHomeTab(
     onStream: (RemoteInstance) -> Unit,
     onOpenDesktop: () -> Unit,
     onStartStop: (RemoteInstance, Boolean) -> Unit,
+    discoveredHosts: List<DiscoveredHost> = emptyList(),
+    isScanningLan: Boolean = false,
+    savedHosts: List<SavedHost> = emptyList(),
+    onScanLan: () -> Unit = {},
+    onSelectDiscoveredHost: (DiscoveredHost) -> Unit = {},
+    onSelectSavedHost: (SavedHost) -> Unit = {},
 ) {
     val p = LocalAetherPalette.current
     val runningList = instances.filter { it.state == "running" || it.state == "afk_headless" }
@@ -894,25 +943,80 @@ internal fun CompactHomeTab(
                     shape = RoundedCornerShape(12.dp),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically,
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp),
                     ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(if (hostOnline) "No running devices" else "Connect your PC", color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.sp)
-                            Text(
-                                if (hostOnline) "Start any device below to stream." else "Enter a 6-digit code from AetherDroid.",
-                                color = p.muted,
-                                fontSize = 12.sp,
-                            )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically,
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(if (hostOnline) "No running devices" else "Connect your PC", color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 14.5.sp)
+                                Text(
+                                    if (hostOnline) "Start any device below to stream." else "Scan local Wi-Fi or reconnect to a remembered PC.",
+                                    color = p.muted,
+                                    fontSize = 12.sp,
+                                )
+                            }
+                            if (!hostOnline) {
+                                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Button(
+                                        onClick = onScanLan,
+                                        enabled = !isScanningLan,
+                                        shape = RoundedCornerShape(8.dp),
+                                        colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
+                                    ) { Text(if (isScanningLan) "Scanning…" else "Scan LAN", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp) }
+                                    TextButton(onClick = onPair) {
+                                        Text("Manual", color = p.muted, fontSize = 12.5.sp)
+                                    }
+                                }
+                            }
                         }
-                        if (!hostOnline) {
-                            Button(
-                                onClick = onPair,
-                                shape = RoundedCornerShape(8.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = p.accent, contentColor = p.accentFg),
-                            ) { Text("Pair", fontWeight = FontWeight.SemiBold, fontSize = 12.5.sp) }
+                        if (!hostOnline && discoveredHosts.isNotEmpty()) {
+                            Text("Nearby PCs", color = p.muted, fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)
+                            discoveredHosts.forEach { h ->
+                                Surface(
+                                    color = p.bg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().clickable { onSelectDiscoveredHost(h) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(h.hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            Text("${h.ip}:${h.tlsPort} · ${h.instanceCount} instances", color = p.muted, fontSize = 11.5.sp)
+                                        }
+                                        Text("Pair", color = p.accent, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
+                        }
+                        if (!hostOnline && savedHosts.isNotEmpty()) {
+                            Text("Remembered PCs", color = p.muted, fontWeight = FontWeight.SemiBold, fontSize = 11.5.sp)
+                            savedHosts.take(3).forEach { h ->
+                                Surface(
+                                    color = p.bg,
+                                    shape = RoundedCornerShape(8.dp),
+                                    modifier = Modifier.fillMaxWidth().clickable { onSelectSavedHost(h) },
+                                ) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 9.dp),
+                                        horizontalArrangement = Arrangement.SpaceBetween,
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Column(modifier = Modifier.weight(1f)) {
+                                            Text(h.hostName, color = p.text, fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                                            Text(h.hostUrl, color = p.muted, fontSize = 11.5.sp)
+                                        }
+                                        Text("Connect", color = p.accent, fontWeight = FontWeight.SemiBold, fontSize = 12.sp)
+                                    }
+                                }
+                            }
                         }
                     }
                 }
