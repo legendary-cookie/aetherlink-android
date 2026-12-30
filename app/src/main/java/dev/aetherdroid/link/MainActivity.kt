@@ -310,6 +310,9 @@ private fun AetherLinkRoot(
     var certPin by remember { mutableStateOf(initialSaved?.certPin ?: initCertPin) }
     var hostOnline by remember { mutableStateOf(false) }
     var networkRttMs by remember { mutableLongStateOf(0L) }
+    var networkTransport by remember { mutableStateOf("Checking…") }
+    var reconnectCount by remember { mutableIntStateOf(0) }
+    var networkEpoch by remember { mutableIntStateOf(0) }
     var hwEncoder by remember { mutableStateOf("auto") }
     var statusNote by remember { mutableStateOf("Pair with AetherDroid Desktop to start streaming.") }
 
@@ -337,6 +340,22 @@ private fun AetherLinkRoot(
     val scope = rememberCoroutineScope()
     var isScanningLan by remember { mutableStateOf(false) }
     var authExpired by remember { mutableStateOf(false) }
+
+    DisposableEffect(ctx) {
+        val monitor = NetworkMonitor(ctx) {
+            scope.launch(Dispatchers.Main) {
+                reconnectCount += 1
+                networkEpoch += 1
+                if (!hostOnline || token.isBlank()) {
+                    val found = withContext(Dispatchers.IO) { LanDiscovery.discoverHosts(1200) }
+                    if (found.isNotEmpty()) discoveredHosts = found
+                }
+            }
+        }
+        networkTransport = monitor.currentTransportLabel()
+        monitor.start()
+        onDispose { monitor.stop() }
+    }
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@rememberLauncherForActivityResult
         val parsed = PairingUri.parse(raw)
@@ -437,7 +456,8 @@ private fun AetherLinkRoot(
     }
 
     // Host state + instance list poller
-    LaunchedEffect(token, hostUrl, effectiveCertPin) {
+    LaunchedEffect(token, hostUrl, effectiveCertPin, networkEpoch) {
+        networkTransport = NetworkMonitor(ctx) {}.currentTransportLabel()
         if (token.isBlank()) return@LaunchedEffect
         authExpired = false
         val c = AetherLinkClient(hostUrl.trimEnd('/'), token.trim(), effectiveCertPin)
@@ -576,6 +596,9 @@ private fun AetherLinkRoot(
                                 hostName = hostName,
                                 hostOnline = hostOnline,
                                 networkRttMs = networkRttMs,
+                                networkTransport = networkTransport,
+                                tlsPinned = effectiveCertPin != null,
+                                reconnectCount = reconnectCount,
                                 hwEncoder = hwEncoder,
                                 statusNote = statusNote,
                                 instances = instances,
@@ -707,6 +730,10 @@ private fun AetherLinkRoot(
                                     }
                                 },
                                 certPin = certPin,
+                                networkRttMs = networkRttMs,
+                                networkTransport = networkTransport,
+                                reconnectCount = reconnectCount,
+                                hostOnline = hostOnline,
                                 onCertPinChange = { newPin ->
                                     certPin = newPin
                                     onSaveCertPin(newPin)
@@ -901,6 +928,9 @@ internal fun CompactHomeTab(
     onSelectDiscoveredHost: (DiscoveredHost) -> Unit = {},
     onSelectSavedHost: (SavedHost) -> Unit = {},
     statusNote: String = "",
+    networkTransport: String = "Wi-Fi",
+    tlsPinned: Boolean = false,
+    reconnectCount: Int = 0,
 ) {
     val p = LocalAetherPalette.current
     val runningList = instances.filter { it.state == "running" || it.state == "afk_headless" }
@@ -977,6 +1007,14 @@ internal fun CompactHomeTab(
                                     fontSize = 12.sp,
                                 )
                             }
+                            val tlsLabel = if (tlsPinned) "TLS Pinned" else "Unpinned"
+                            Text(
+                                "$networkTransport · ${networkRttMs}ms · $tlsLabel · $reconnectCount reconnects",
+                                color = p.muted,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                     TextButton(onClick = onOpenDesktop, contentPadding = PaddingValues(horizontal = 10.dp, vertical = 2.dp)) {
@@ -1626,6 +1664,10 @@ internal fun SettingsTab(
     onTokenChange: (String) -> Unit,
     onPair: () -> Unit,
     certPin: String = "",
+    networkRttMs: Long = 0L,
+    networkTransport: String = "Unknown",
+    reconnectCount: Int = 0,
+    hostOnline: Boolean = false,
     onCertPinChange: (String) -> Unit = {},
     discoveredHosts: List<DiscoveredHost> = emptyList(),
     isScanningLan: Boolean = false,
@@ -1646,6 +1688,31 @@ internal fun SettingsTab(
         item {
             Text("Settings & pairing", color = p.text, fontWeight = FontWeight.Bold, fontSize = 18.sp)
             Text(statusNote, color = p.muted, fontSize = 12.5.sp)
+        }
+        item {
+            Surface(
+                color = p.surface,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(6.dp),
+                ) {
+                    Text("Connection diagnostics", color = p.text, fontWeight = FontWeight.Medium, fontSize = 14.sp)
+                    val tlsStatus = if (certPin.isNotBlank()) "Pinned (SHA-256)" else "Unpinned"
+                    Text(
+                        "Status: ${if (hostOnline) "Online" else "Offline"} · Transport: $networkTransport",
+                        color = p.muted,
+                        fontSize = 12.sp,
+                    )
+                    Text(
+                        "RTT: ${networkRttMs}ms · TLS: $tlsStatus · Reconnects: $reconnectCount",
+                        color = p.muted,
+                        fontSize = 12.sp,
+                    )
+                }
+            }
         }
         if (savedHosts.isNotEmpty()) {
             item {

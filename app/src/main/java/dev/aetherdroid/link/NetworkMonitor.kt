@@ -59,6 +59,19 @@ class NetworkMonitor(
 
     fun isRegistered(): Boolean = registered.get()
 
+    fun currentTransportLabel(): String {
+        val manager = cm ?: return "Unknown"
+        val active = manager.activeNetwork ?: return "Offline"
+        val caps = manager.getNetworkCapabilities(active) ?: return "Offline"
+        return when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> "VPN / Tailscale"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "Wi-Fi"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "Cellular"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "Ethernet"
+            else -> "Other"
+        }
+    }
+
     internal fun notifyDebounced(nowMs: Long = System.currentTimeMillis()) {
         if (!registered.get()) return
         val prev = lastNotifyMs.get()
