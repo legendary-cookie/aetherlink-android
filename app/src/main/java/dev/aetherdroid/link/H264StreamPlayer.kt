@@ -26,6 +26,26 @@ data class VideoClockSnapshot(
         val deltaUs = (nowMonoNs - capturedMonoNs).coerceIn(0L, 2_000_000_000L) / 1000L
         return renderedElapsedUs + deltaUs
     }
+
+    companion object {
+        /**
+         * Anchors rendered elapsed time strictly to [streamClockBaseNs] (captured when the HTTP
+         * response headers carrying `X-Aether-Stream-Clock-Us` arrive) rather than pre-codec/pre-TLS
+         * `sessionStartNs`, preventing `connectMs` from biasing downstream A/V sync.
+         */
+        fun fromHeaderAnchor(
+            serverStartClockUs: Long,
+            streamClockBaseNs: Long,
+            renderedMonoNs: Long,
+        ): VideoClockSnapshot {
+            val elapsedUs = (renderedMonoNs - streamClockBaseNs).coerceAtLeast(0L) / 1000L
+            return VideoClockSnapshot(
+                serverStartClockUs = serverStartClockUs,
+                renderedElapsedUs = elapsedUs,
+                capturedMonoNs = renderedMonoNs,
+            )
+        }
+    }
 }
 
 data class StreamTelemetry(
@@ -43,6 +63,7 @@ data class StreamTelemetry(
     val decoderName: String = "",
     val streamClockUs: Long = 0L,
     val streamElapsedUs: Long = 0L,
+    val decodedFrames: Long = 0L,
 )
 
 /**
@@ -95,6 +116,12 @@ class H264StreamPlayer(
     companion object {
         /** DEF-SEC-010: Hard cap on unframed Annex-B NAL accumulation to prevent OOM on corrupt streams. */
         internal const val MAX_NAL_BYTES = 4 * 1024 * 1024
+
+        /** Normalize frame count over actual elapsed window duration so 30 fps doesn't read as 31 fps at 1033 ms. */
+        internal fun computeNormalizedFps(frameCount: Int, elapsedMs: Long): Int {
+            if (frameCount <= 0 || elapsedMs <= 0L) return 0
+            return ((frameCount.toLong() * 1000L + elapsedMs / 2L) / elapsedMs).toInt()
+        }
     }
     private val running = AtomicBoolean(false)
     private var worker: Thread? = null
@@ -161,12 +188,14 @@ class H264StreamPlayer(
                 return -1L
             }
             val serverStreamClockUs = conn.getHeaderField("X-Aether-Stream-Clock-Us")?.toLongOrNull() ?: 0L
-            val connectMs = ((System.nanoTime() - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
+            val streamClockBaseNs = System.nanoTime()
+            val connectMs = ((streamClockBaseNs - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
 
             val input = BufferedInputStream(conn.inputStream, 64 * 1024)
             val nalBuf = ByteArrayOutputStream(64 * 1024)
             val readBuf = ByteArray(16 * 1024)
             var frameCount = 0
+            var totalDecodedFrames = 0L
             var bytesInWindow = 0L
             var droppedFrames = 0
             var firstFrameMs = 0L
@@ -214,14 +243,14 @@ class H264StreamPlayer(
                                     firstFrameMs = ((renderedMonoNs - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
                                 }
                                 anyFrameRendered = true
+                                totalDecodedFrames++
                                 recovery.onFrameDecoded()
-                                val renderedElapsedUs = (renderedMonoNs - sessionStartNs) / 1000L
                                 if (serverStreamClockUs > 0L) {
                                     onVideoClockAnchor(
-                                        VideoClockSnapshot(
+                                        VideoClockSnapshot.fromHeaderAnchor(
                                             serverStartClockUs = serverStreamClockUs,
-                                            renderedElapsedUs = renderedElapsedUs,
-                                            capturedMonoNs = renderedMonoNs,
+                                            streamClockBaseNs = streamClockBaseNs,
+                                            renderedMonoNs = renderedMonoNs,
                                         ),
                                     )
                                 }
@@ -230,7 +259,7 @@ class H264StreamPlayer(
                                 val now = System.currentTimeMillis()
                                 if (now - fpsWindowStart >= 1000L) {
                                     val elapsedMs = (now - fpsWindowStart).coerceAtLeast(1L)
-                                    lastFps = frameCount
+                                    lastFps = computeNormalizedFps(frameCount, elapsedMs)
                                     val kbps = ((bytesInWindow * 8L) / elapsedMs).toInt()
                                     frameCount = 0
                                     bytesInWindow = 0L
@@ -250,14 +279,15 @@ class H264StreamPlayer(
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
                                             streamClockUs = serverStreamClockUs,
-                                            streamElapsedUs = (System.nanoTime() - sessionStartNs) / 1000L,
+                                            streamElapsedUs = (System.nanoTime() - streamClockBaseNs).coerceAtLeast(0L) / 1000L,
+                                            decodedFrames = totalDecodedFrames,
                                         )
                                     )
                                     if (now - lastLogMs >= 2000L) {
                                         lastLogMs = now
                                         Log.i(
                                             "AetherLinkStream",
-                                            "LIVE decoder=$hwName res=${curW}x${curH} fps=$lastFps kbps=$kbps connect_ms=$connectMs first_frame_ms=$firstFrameMs decode_ms=$lastDecodeMs drops=$droppedFrames recoveries=${recovery.totalRecoveries}",
+                                            "LIVE decoder=$hwName res=${curW}x${curH} fps=$lastFps kbps=$kbps connect_ms=$connectMs first_frame_ms=$firstFrameMs decode_ms=$lastDecodeMs drops=$droppedFrames recoveries=${recovery.totalRecoveries} decoded_frames=$totalDecodedFrames",
                                         )
                                     }
                                 } else if (frameCount == 1 && lastFps == 0) {
@@ -276,7 +306,8 @@ class H264StreamPlayer(
                                             droppedFrames = droppedFrames,
                                             decoderName = hwName,
                                             streamClockUs = serverStreamClockUs,
-                                            streamElapsedUs = (System.nanoTime() - sessionStartNs) / 1000L,
+                                            streamElapsedUs = (System.nanoTime() - streamClockBaseNs).coerceAtLeast(0L) / 1000L,
+                                            decodedFrames = totalDecodedFrames,
                                         )
                                     )
                                 }

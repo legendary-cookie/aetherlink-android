@@ -101,4 +101,36 @@ class AudioJitterBufferTest {
         // Stalled video stream clamps extrapolation to +2s rather than drifting forever
         assertEquals(2_500_000L, anchor.currentExpectedElapsedUs(20_000_000_000L))
     }
+
+    @Test
+    fun videoClockHeaderAnchorExcludesPreConnectSetupDelay() {
+        // MediaCodec init + TLS handshake takes 250 ms before HTTP response headers arrive.
+        val serverStartClockUs = 50_000_000L
+        val streamClockBaseNs = 10_250_000_000L
+        val firstFrameRenderedNs = 10_300_000_000L // 50 ms after HTTP headers arrived
+
+        val anchor = VideoClockSnapshot.fromHeaderAnchor(
+            serverStartClockUs = serverStartClockUs,
+            streamClockBaseNs = streamClockBaseNs,
+            renderedMonoNs = firstFrameRenderedNs,
+        )
+        assertEquals(50_000L, anchor.renderedElapsedUs)
+
+        // Audio frame timestamped at serverStartClockUs + 50 ms should measure 0 ms A/V offset
+        // rather than -250 ms of pre-connect bias.
+        val jb = AudioJitterBuffer(targetFrames = 1, maxFrames = 4)
+        jb.push(AudioPacket(AudioFrameHeader(1, serverStartClockUs + 50_000L, 1, 0, 3840), makeTonePcm(100)))
+        jb.pop()
+        assertEquals(0L, jb.computeAvOffsetMs(anchor.serverStartClockUs, anchor.renderedElapsedUs))
+    }
+
+    @Test
+    fun normalizedFpsAccountsForActualElapsedWindowDuration() {
+        // 30 fps stream firing window at 1033 ms (31 frames) or 1066 ms (32 frames) normalizes to 30 fps
+        assertEquals(30, H264StreamPlayer.computeNormalizedFps(31, 1033L))
+        assertEquals(30, H264StreamPlayer.computeNormalizedFps(32, 1066L))
+        assertEquals(60, H264StreamPlayer.computeNormalizedFps(62, 1033L))
+        assertEquals(0, H264StreamPlayer.computeNormalizedFps(0, 1000L))
+        assertEquals(0, H264StreamPlayer.computeNormalizedFps(30, 0L))
+    }
 }
