@@ -123,31 +123,60 @@ class H264StreamPlayer(
             return ((frameCount.toLong() * 1000L + elapsedMs / 2L) / elapsedMs).toInt()
         }
     }
+    private class CodecRecoveryActionException(
+        val action: CodecRecoveryPolicy.Action,
+        val backoffMs: Long,
+        cause: Throwable,
+    ) : Exception(cause)
+
     private val running = AtomicBoolean(false)
+    private val everRendered = AtomicBoolean(false)
+    private val generation = java.util.concurrent.atomic.AtomicLong(0L)
+    @Volatile
     private var worker: Thread? = null
+    @Volatile
+    private var activeConn: HttpURLConnection? = null
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
-        worker = Thread({ runLoop() }, "AetherLink-H264").apply {
+        val myGen = generation.incrementAndGet()
+        worker = Thread({ runLoop(myGen) }, "AetherLink-H264").apply {
             isDaemon = true
             start()
         }
     }
 
     fun stop() {
+        generation.incrementAndGet()
         running.set(false)
-        worker?.interrupt()
+        val connToClose = activeConn
+        activeConn = null
+        runCatching { connToClose?.disconnect() }
+        val w = worker
         worker = null
+        w?.interrupt()
+        if (w != null && Thread.currentThread() !== w) {
+            runCatching { w.join(1500L) }
+        }
     }
 
     private val recovery = CodecRecoveryPolicy()
 
-    private fun runLoop() {
-        while (running.get()) {
-            val backoffMs = runSingleSession()
-            if (backoffMs < 0L || !running.get()) break
-            if (backoffMs > 0L) {
-                runCatching { Thread.sleep(backoffMs) }
+    private fun isSessionActive(myGen: Long): Boolean =
+        running.get() && generation.get() == myGen
+
+    private fun runLoop(myGen: Long) {
+        try {
+            while (isSessionActive(myGen)) {
+                val backoffMs = runSingleSession(myGen)
+                if (backoffMs < 0L || !isSessionActive(myGen)) break
+                if (backoffMs > 0L) {
+                    runCatching { Thread.sleep(backoffMs) }
+                }
+            }
+        } finally {
+            if (generation.get() == myGen) {
+                running.set(false)
             }
         }
     }
@@ -162,7 +191,7 @@ class H264StreamPlayer(
         }
     }
 
-    private fun runSingleSession(): Long {
+    private fun runSingleSession(myGen: Long): Long {
         var codec: MediaCodec? = null
         var conn: HttpURLConnection? = null
         var anyFrameRendered = false
@@ -183,8 +212,10 @@ class H264StreamPlayer(
                 readTimeout = 8000
                 requestMethod = "GET"
             }
+            activeConn = conn
+            if (!isSessionActive(myGen)) return -1L
             if (conn.responseCode !in 200..299) {
-                onFallbackNeeded()
+                if (!everRendered.get()) onFallbackNeeded()
                 return -1L
             }
             val serverStreamClockUs = conn.getHeaderField("X-Aether-Stream-Clock-Us")?.toLongOrNull() ?: 0L
@@ -233,7 +264,7 @@ class H264StreamPlayer(
                     } else {
                         droppedFrames++
                     }
-                    while (running.get()) {
+                    while (isSessionActive(myGen)) {
                         val outIdx = dec.dequeueOutputBuffer(info, 2_000)
                         when {
                             outIdx >= 0 -> {
@@ -243,6 +274,7 @@ class H264StreamPlayer(
                                     firstFrameMs = ((renderedMonoNs - sessionStartNs) / 1_000_000L).coerceAtLeast(1L)
                                 }
                                 anyFrameRendered = true
+                                everRendered.set(true)
                                 totalDecodedFrames++
                                 recovery.onFrameDecoded()
                                 if (serverStreamClockUs > 0L) {
@@ -321,12 +353,12 @@ class H264StreamPlayer(
                         }
                     }
                 } catch (ce: MediaCodec.CodecException) {
-                    val (action, _) = recovery.onError()
+                    val (action, backoffMs) = recovery.onError()
                     if (ce.isTransient || action == CodecRecoveryPolicy.Action.FLUSH_AND_WAIT_IDR) {
                         runCatching { dec.flush() }
                         awaitingIdr = true
                     } else {
-                        throw ce
+                        throw CodecRecoveryActionException(action, backoffMs, ce)
                     }
                 }
             }
@@ -337,7 +369,7 @@ class H264StreamPlayer(
             var zeroCount = 0
             var discardingOversizedNal = false
             val startTime = System.currentTimeMillis()
-            while (running.get()) {
+            while (isSessionActive(myGen)) {
                 val n = input.read(readBuf)
                 if (n <= 0) break
                 bytesInWindow += n.toLong()
@@ -389,18 +421,35 @@ class H264StreamPlayer(
                     }
                 }
                 if (!anyFrameRendered && System.currentTimeMillis() - startTime > 3000L) {
+                    if (!everRendered.get()) {
+                        onFallbackNeeded()
+                        return -1L
+                    }
+                    return 400L
+                }
+            }
+            if (!anyFrameRendered && isSessionActive(myGen)) {
+                if (!everRendered.get()) {
                     onFallbackNeeded()
                     return -1L
                 }
+                return 400L
             }
-            if (!anyFrameRendered && running.get()) {
-                onFallbackNeeded()
-                return -1L
+            return if (isSessionActive(myGen)) 400L else -1L
+        } catch (ce: CodecRecoveryActionException) {
+            if (!isSessionActive(myGen)) return -1L
+            return when (ce.action) {
+                CodecRecoveryPolicy.Action.GIVE_UP -> {
+                    onFallbackNeeded()
+                    -1L
+                }
+                CodecRecoveryPolicy.Action.FLUSH_AND_WAIT_IDR,
+                CodecRecoveryPolicy.Action.RESTART_DECODER -> 200L
+                CodecRecoveryPolicy.Action.RECONNECT_BACKOFF -> ce.backoffMs
             }
-            return if (running.get()) 400L else -1L
         } catch (_: Throwable) {
-            if (running.get()) {
-                if (!anyFrameRendered) {
+            if (isSessionActive(myGen)) {
+                if (!everRendered.get()) {
                     onFallbackNeeded()
                     return -1L
                 }
@@ -417,6 +466,9 @@ class H264StreamPlayer(
             }
             return -1L
         } finally {
+            if (activeConn === conn) {
+                activeConn = null
+            }
             runCatching { conn?.disconnect() }
             runCatching { codec?.stop() }
             runCatching { codec?.release() }

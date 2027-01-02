@@ -36,6 +36,10 @@ android {
     }
 }
 
+dependencyLocking {
+    lockMode.set(LockMode.STRICT)
+}
+
 configurations.matching {
     it.name in setOf(
         "releaseRuntimeClasspath",

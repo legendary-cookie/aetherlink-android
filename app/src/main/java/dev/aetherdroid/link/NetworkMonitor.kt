@@ -4,14 +4,17 @@ import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
-import android.net.NetworkRequest
+import android.os.Handler
+import android.os.Looper
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /**
- * Lifecycle-safe [ConnectivityManager.NetworkCallback] monitor that detects
- * Wi-Fi <-> Cellular <-> VPN/Tailscale interface transitions and notifies the
- * caller (debounced) so active streams and LAN discovery can recover automatically.
+ * Lifecycle-safe default-network [ConnectivityManager.NetworkCallback] monitor that detects
+ * genuine Wi-Fi <-> Cellular <-> VPN/Tailscale default-route transitions (ignoring initial
+ * registration callbacks and signal/bandwidth-only churn) with trailing-edge debouncing so
+ * Wi-Fi-loss -> cellular-recovery transitions always deliver the final healthy state.
  */
 class NetworkMonitor(
     context: Context,
@@ -22,24 +25,60 @@ class NetworkMonitor(
         .getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val registered = AtomicBoolean(false)
     private val lastNotifyMs = AtomicLong(0L)
+    private val lastSignature = AtomicReference<String?>(null)
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private val pendingTrailing = Runnable {
+        if (registered.get()) {
+            lastNotifyMs.set(System.currentTimeMillis())
+            onNetworkChanged()
+        }
+    }
+
+    private fun buildSignature(network: Network?, caps: NetworkCapabilities?): String {
+        if (network == null || caps == null) return "offline"
+        val transports = buildString {
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) append('V')
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) append('W')
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)) append('C')
+            if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) append('E')
+        }
+        val validated = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return "${network}:$transports:$validated"
+    }
+
+    private fun onSignatureObserved(sig: String) {
+        if (!registered.get()) return
+        val prev = lastSignature.getAndSet(sig)
+        // Skip initial baseline callback upon registration and ignore no-op capability churn.
+        if (prev == null || prev == sig) return
+        mainHandler.removeCallbacks(pendingTrailing)
+        mainHandler.postDelayed(pendingTrailing, debounceMs.coerceAtLeast(0L))
+    }
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network: Network) = notifyDebounced()
-        override fun onLost(network: Network) = notifyDebounced()
+        override fun onAvailable(network: Network) {
+            val caps = cm?.getNetworkCapabilities(network)
+            onSignatureObserved(buildSignature(network, caps))
+        }
+
+        override fun onLost(network: Network) {
+            onSignatureObserved("offline")
+        }
+
         override fun onCapabilitiesChanged(
             network: Network,
             networkCapabilities: NetworkCapabilities,
-        ) = notifyDebounced()
+        ) {
+            onSignatureObserved(buildSignature(network, networkCapabilities))
+        }
     }
 
     fun start(): Boolean {
         val manager = cm ?: return false
         if (!registered.compareAndSet(false, true)) return true
+        lastSignature.set(null)
         return try {
-            val req = NetworkRequest.Builder()
-                .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-                .build()
-            manager.registerNetworkCallback(req, callback)
+            manager.registerDefaultNetworkCallback(callback)
             true
         } catch (_: Throwable) {
             registered.set(false)
@@ -50,6 +89,8 @@ class NetworkMonitor(
     fun stop() {
         val manager = cm ?: return
         if (registered.compareAndSet(true, false)) {
+            mainHandler.removeCallbacks(pendingTrailing)
+            lastSignature.set(null)
             try {
                 manager.unregisterNetworkCallback(callback)
             } catch (_: Throwable) {

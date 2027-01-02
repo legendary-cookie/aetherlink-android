@@ -342,19 +342,26 @@ private fun AetherLinkRoot(
     var authExpired by remember { mutableStateOf(false) }
 
     DisposableEffect(ctx) {
+        var discoveryJob: kotlinx.coroutines.Job? = null
         val monitor = NetworkMonitor(ctx) {
             scope.launch(Dispatchers.Main) {
                 reconnectCount += 1
                 networkEpoch += 1
                 if (!hostOnline || token.isBlank()) {
-                    val found = withContext(Dispatchers.IO) { LanDiscovery.discoverHosts(1200) }
-                    if (found.isNotEmpty()) discoveredHosts = found
+                    discoveryJob?.cancel()
+                    discoveryJob = scope.launch {
+                        val found = withContext(Dispatchers.IO) { LanDiscovery.discoverHosts(1200) }
+                        if (found.isNotEmpty()) discoveredHosts = found
+                    }
                 }
             }
         }
         networkTransport = monitor.currentTransportLabel()
         monitor.start()
-        onDispose { monitor.stop() }
+        onDispose {
+            discoveryJob?.cancel()
+            monitor.stop()
+        }
     }
     val qrLauncher = rememberLauncherForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@rememberLauncherForActivityResult
@@ -362,31 +369,41 @@ private fun AetherLinkRoot(
         if (parsed == null) {
             statusNote = "Invalid AetherLink QR code."
         } else {
-            hostName = parsed.hostName
-            val newUrl = "https://${parsed.host}:${parsed.tlsPort}"
-            hostUrl = newUrl
-            pairingCode = parsed.code
-            certPin = parsed.certSha256
-            onSaveCertPin(parsed.certSha256)
+            // P1-01: Keep QR target host/pin strictly local until completePairing succeeds so an
+            // untrusted QR code can NEVER cause the poller to leak the existing host's session token
+            // or overwrite the pinned certificate of a previously paired host.
+            val targetHostName = parsed.hostName
+            val targetUrl = "https://${parsed.host}:${parsed.tlsPort}"
+            val targetPin = parsed.certSha256
+            val targetCode = parsed.code
+            statusNote = "Pairing with $targetHostName…"
             scope.launch {
-                val c = AetherLinkClient(newUrl, "", parsed.certSha256)
-                runCatching { c.completePairing(parsed.code, Build.MODEL) }
+                val c = AetherLinkClient(targetUrl, "", targetPin)
+                runCatching { c.completePairing(targetCode, Build.MODEL) }
                     .onSuccess {
+                        hostName = targetHostName
+                        hostUrl = targetUrl
+                        pairingCode = targetCode
+                        certPin = targetPin
                         token = it.sessionToken
                         hostOnline = true
+                        onSaveCertPin(targetPin)
                         saveHostSafely(
                             SavedHost(
-                                hostName = parsed.hostName,
-                                hostUrl = newUrl,
+                                hostName = targetHostName,
+                                hostUrl = targetUrl,
                                 sessionToken = it.sessionToken,
-                                certPin = parsed.certSha256,
+                                certPin = targetPin,
                                 lastConnectedMs = System.currentTimeMillis(),
                             ),
                         )
-                        statusNote = "Paired with ${parsed.hostName} as ${it.role}"
+                        statusNote = "Paired with $targetHostName as ${it.role}"
                         tab = 0
                     }
-                    .onFailure { statusNote = "Pairing failed: ${it.message}" }
+                    .onFailure { err ->
+                        if (err is kotlinx.coroutines.CancellationException) throw err
+                        statusNote = "Pairing failed: ${err.message}"
+                    }
             }
         }
     }
@@ -469,6 +486,7 @@ private fun AetherLinkRoot(
                 hostOnline = true
                 authExpired = false
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 hostOnline = false
                 if (err.message?.contains("401") == true || err.message?.contains("Unauthorized", ignoreCase = true) == true) {
                     unauthorized = true
@@ -491,6 +509,7 @@ private fun AetherLinkRoot(
                     activeInstance = running.first()
                 }
             }.onFailure { err ->
+                if (err is kotlinx.coroutines.CancellationException) throw err
                 if (err.message?.contains("401") == true) {
                     authExpired = true
                     hostOnline = false
